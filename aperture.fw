@@ -255,6 +255,7 @@ function frame() returns bool
     end
     debug_lines = []
     check_watched()
+    check_clips()
     hot.reload()
     return open
 end
@@ -1811,6 +1812,8 @@ end
 # Draw in 3D through a camera until end_3d(). Depth is tested, and 2D drawing (the HUD)
 # continues after end_3d().
 function begin_3d(Camera3D camera)
+    send_sky()
+    send_effects()
     var view = camera
     var offset = shake_offset()
     if offset.x != 0 or offset.y != 0 do
@@ -1829,6 +1832,14 @@ function begin_3d(Camera3D camera)
 end
 function end_3d()
     nat.ap_end3d()
+    if 0 in after_3d_hooks and nat.ap_capturing() and not in_after_3d do
+        in_after_3d = true
+        try
+            after_3d_hooks[0]()
+        finally
+            in_after_3d = false
+        end
+    end
 end
 # A camera circling a point: `yaw` and `pitch` in degrees, `distance` away from it.
 function orbit(Vec3 target, double yaw, double pitch, double distance) returns Camera3D
@@ -1892,6 +1903,17 @@ end
 function torus(double radius = 0.5, double tube = 0.2, int rings = 32, int sides = 16) returns Mesh
     return Mesh(nat.ap_mesh_torus(radius, tube, rings, sides))
 end
+# A capsule standing upright, `height` tall from end to end, centered on the origin.
+function capsule(double radius = 0.25, double height = 1, int slices = 24, int rings = 8) returns Mesh
+    var reach = math.max(height / 2 - radius, 0.0)
+    return Mesh(nat.ap_mesh_capsule(radius, radius, reach, -reach, slices, rings))
+end
+# A rounded limb hanging from its origin: `length` down from a joint `top` in radius to an end
+# `bottom` in radius. Arms, legs, fingers, tails, and necks of characters built from parts.
+function limb(double length, double top = 0.08, double bottom = 0.06, int slices = 16,
+        int rings = 6) returns Mesh
+    return Mesh(nat.ap_mesh_capsule(top, bottom, 0, -length, slices, rings))
+end
 # Loads a Wavefront OBJ file as one mesh (load_model keeps its materials, and reads glTF).
 function load_mesh(string path) returns Mesh
     return Mesh(nat.ap_mesh_load(path))
@@ -1947,6 +1969,12 @@ function draw(Mesh mesh, Vec3 position, Color tint = WHITE, Vec3 rotation = Vec3
     nat.ap_mesh_draw(mesh.id, texture_id(texture), material_id(material), position.x, position.y,
         position.z, rotation.x, rotation.y, rotation.z, size.x, size.y, size.z, tint.r, tint.g,
         tint.b, tint.a)
+end
+# Draws a mesh placed by a matrix: from transform(), a Rig's bones, or vecmath.
+function draw_at(Mesh mesh, Mat4 placement, Material? material = null, Color tint = WHITE,
+        Texture? texture = null)
+    nat.ap_mesh_draw_matrix(mesh.id, texture_id(texture), material_id(material), placement, tint.r,
+        tint.g, tint.b, tint.a)
 end
 # Draws a mesh with a material (the same as draw() with the material last).
 function draw_material(Mesh mesh, Material material, Vec3 position,
@@ -2101,6 +2129,18 @@ class Material
     # Whether lights are ignored, showing the color as it is.
     function unlit(bool on)
         this.set_flag(4, on)
+    end
+    # Sways in the wind: vertices move up to `amount` units at `speed`. `anchored` sways the
+    # more the higher above the mesh's origin (grass and plants standing on the ground);
+    # otherwise everything moves alike (leaves, hanging things). 0 stops it.
+    function sway(double amount = 0.08, double speed = 1.5, bool anchored = true)
+        nat.ap_material_sway(this.id, amount, speed, anchored)
+    end
+    # Water: moving waves of `waves` strength and `size` units bend the light, and the surface
+    # reflects the sky (see Sky), more at a glancing angle, so lakes and seas shine. The
+    # material's color is the water's own; make it transparent to see into it.
+    function water(bool on = true, double waves = 1, double size = 2, double speed = 1)
+        nat.ap_material_water(this.id, on, waves, size, speed)
     end
     private function set_flag(int bit, bool on)
         var has = this.flags % (bit * 2) >= bit
@@ -2289,6 +2329,11 @@ function draw_model(Model model, Vec3 position, Color tint = WHITE,
         rotation.x, rotation.y, rotation.z, size.x, size.y, size.z, tint.r, tint.g, tint.b,
         tint.a)
 end
+# Draws a model placed by a matrix.
+function draw_model_at(Model model, Mat4 placement, Color tint = WHITE, Material? material = null)
+    nat.ap_model_draw_matrix(model.id, material_id(material), placement, tint.r, tint.g, tint.b,
+        tint.a)
+end
 # Draws a model once for every transform in one call, like draw_many() (all in the same pose).
 function draw_model_many(Model model, Mat4[] transforms, Color[] colors = [],
         Color tint = WHITE, Material? material = null)
@@ -2364,9 +2409,11 @@ end
 function ambient(Color color)
     nat.ap_ambient(color.r, color.g, color.b)
 end
-# The directional light: the direction it shines in, and its color.
-function sun(Vec3 direction, Color color = WHITE)
+# The directional light: the direction it shines in, its color, and how bright (1 as the color
+# is; with effects on, daylight can be brighter than white: 2 to 3 looks like a sunny day).
+function sun(Vec3 direction, Color color = WHITE, double strength = 1)
     nat.ap_sun(direction.x, direction.y, direction.z, color.r, color.g, color.b)
+    nat.ap_sun_strength(strength)
 end
 # Point light `index` (0 to 7) at a position, fading out at `range`.
 function light(int index, Vec3 position, Color color = WHITE, double range = 10)
@@ -2390,6 +2437,600 @@ end
 function no_fog()
     nat.ap_fog(0, 0, 0, 0, 0)
 end
+# How far the edges of shadows blur, in shadow-map texels (1.5 by default; 0 is hard).
+function shadow_softness(double texels)
+    nat.ap_shadow_softness(texels)
+end
+
+# --- Sky -------------------------------------------------------------------------------------
+
+# A sky drawn behind everything in 3D: a gradient from the ground to the horizon to the top, a
+# glow around the sun, the sun and the moon, stars, and drifting clouds. While it is in use it
+# also lights the world: surfaces take light from the whole sky above and around them, and
+# smooth and metal ones reflect it.
+#
+#     var sky = ap.Sky()
+#     sky.time(17.5)                  # late afternoon: moves the sun and colors everything
+#     ap.use_sky(sky)
+#     while ap.frame() do
+#         sky.time(sky.hours + ap.delta() * 0.1)     # a day passing
+#         ap.scene_3d(camera, scene)
+#     end
+#
+# Every field can be set by hand instead (after time(), which sets most of them). Colors are
+# as on screen; `brightness` multiplies the whole sky.
+class Sky
+    Color zenith = Color(70, 130, 220)
+    Color horizon = Color(185, 212, 236)
+    Color ground = Color(90, 88, 84)
+    # The haze around the sun, strongest at sunrise and sunset.
+    Color glow = Color(255, 236, 210)
+    # The direction toward the sun.
+    Vec3 toward_sun = Vec3(0.4, 0.8, 0.45)
+    Color sun_color = Color(255, 250, 240)
+    double sun_brightness = 40
+    double sun_size = 1.2
+    Color moon_color = Color(220, 228, 255)
+    double moon_brightness = 0
+    double moon_size = 1.6
+    # How much of the sky clouds cover (0 to 1), how opaque, how large (smaller numbers make
+    # bigger clouds), how fast they drift, how soft their edges, and how many octaves of detail.
+    double clouds = 0.45
+    double cloud_opacity = 0.9
+    double cloud_scale = 1.4
+    double cloud_speed = 0.02
+    double cloud_softness = 0.35
+    int cloud_detail = 6
+    Color cloud_color = Color(250, 250, 255)
+    double stars = 0
+    # How strongly the sky lights the world (0 leaves only the sun and ambient()).
+    double light = 1
+    double brightness = 1
+    # The hour time() last set, 0 to 24.
+    double hours = 12
+    # The sun's path for time(): it rises in this direction (degrees around y; 0 is +x) and
+    # stands this many degrees from straight up at noon.
+    double path_heading = 0
+    double path_tilt = 30
+    # Whether time() also sets the sun (or moon) light, ambient light, and their colors.
+    bool lights_world = true
+    # How bright daylight is with effects on, where light can be brighter than white.
+    double daylight = 2.6
+
+    # Sets the sky as it looks at an hour of the day (0 to 24, wrapping): the sun's place, the
+    # colors of the sky and clouds, stars at night, and (when lights_world) the light.
+    function time(double hours)
+        var h = hours % 24
+        if h < 0 do
+            h += 24
+        end
+        this.hours = h
+        var angle = (h - 6) / 12 * math.PI
+        var tilt = this.path_tilt * math.PI / 180
+        var heading = this.path_heading * math.PI / 180
+        var east = Vec3(math.cos(heading), 0, -math.sin(heading))
+        var south = Vec3(math.sin(heading), 0, math.cos(heading))
+        var high = Vec3(0, math.cos(tilt), 0) + south * math.sin(tilt)
+        this.toward_sun = (east * math.cos(angle) + high * math.sin(angle)).normalized()
+        var elevation = math.asin(math.clamp(this.toward_sun.y, -1.0, 1.0)) * 180 / math.PI
+        # Keys by the sun's elevation in degrees: night, twilight, sunrise, morning, day.
+        double[] at = [-18, -6, 1, 10, 30]
+        Color[] zeniths = [Color(14, 22, 50), Color(42, 58, 112), Color(68, 98, 160), Color(74, 126, 205),
+            Color(62, 124, 222)]
+        Color[] horizons = [Color(26, 34, 62), Color(128, 96, 120), Color(250, 160, 104),
+            Color(214, 214, 214), Color(182, 210, 236)]
+        Color[] grounds = [Color(12, 14, 20), Color(44, 38, 44), Color(110, 86, 70), Color(100, 96, 90),
+            Color(96, 94, 90)]
+        Color[] glows = [Color(0, 0, 0), Color(130, 56, 40), Color(220, 100, 44), Color(255, 200, 150),
+            Color(255, 236, 210)]
+        Color[] suns = [Color(255, 120, 60), Color(255, 120, 60), Color(255, 160, 90), Color(255, 225, 190),
+            Color(255, 248, 236)]
+        Color[] cloud_colors = [Color(26, 30, 44), Color(120, 90, 110), Color(255, 190, 150),
+            Color(250, 240, 230), Color(250, 250, 255)]
+        this.zenith = keyed_color(elevation, at, zeniths)
+        this.horizon = keyed_color(elevation, at, horizons)
+        this.ground = keyed_color(elevation, at, grounds)
+        this.glow = keyed_color(elevation, at, glows)
+        this.sun_color = keyed_color(elevation, at, suns)
+        this.cloud_color = keyed_color(elevation, at, cloud_colors)
+        this.stars = math.clamp((-elevation - 4) / 10, 0.0, 1.0)
+        this.moon_brightness = math.clamp((-elevation + 2) / 8, 0.0, 1.0) * 1.5
+        this.sun_brightness = 40 * math.clamp((elevation + 2) / 4, 0.0, 1.0)
+        if not this.lights_world do
+            return
+        end
+        # The sun lights the day and the moon the night, each fading out near the horizon so
+        # the shadows can swap sides unseen.
+        var power = this.daylight if nat.ap_effects_on() else 1.0
+        if elevation > -3 do
+            var strength = math.clamp((elevation + 3) / 10, 0.0, 1.0)
+            sun(-this.toward_sun, this.sun_color, power * strength * strength)
+        else do
+            var strength = math.clamp((-elevation - 3) / 6, 0.0, 1.0)
+            sun(this.toward_sun, Color(150, 172, 255), power * 0.3 * strength)
+        end
+        ambient(Color(10, 12, 18))
+    end
+    # Draw this sky in 3D from now on (the same as use_sky(this)).
+    function use()
+        use_sky(this)
+    end
+    # The sky's color in a direction (without clouds), for fog and backgrounds that match it.
+    function color_at(Vec3 direction) returns Color
+        var d = direction.normalized()
+        var t = math.pow(math.clamp(d.y, 0.0, 1.0), 0.5)
+        var c = this.horizon.lerp(this.zenith, t) if d.y >= 0 else this.horizon.lerp(this.ground,
+            math.clamp(-d.y * 5, 0.0, 1.0))
+        return c
+    end
+end
+private function keyed_color(double x, double[] at, Color[] colors) returns Color
+    if x <= at[0] do
+        return colors[0]
+    end
+    for i in 1..<at.length do
+        if x <= at[i] do
+            var t = (x - at[i - 1]) / (at[i] - at[i - 1])
+            return colors[i - 1].lerp(colors[i], smooth(t))
+        end
+    end
+    return colors[colors.length - 1]
+end
+private Sky? current_sky = null
+# Draws a sky behind every 3D view from now on; null (or no_sky) stops.
+function use_sky(Sky? sky)
+    current_sky = sky
+    send_sky()
+end
+function no_sky()
+    use_sky(null)
+end
+# The sky in use, if any.
+function sky() returns Sky?
+    return current_sky
+end
+private function light_of(Color c, double scale) returns double[]
+    return [math.pow(double(c.r) / 255, 2.2) * scale, math.pow(double(c.g) / 255, 2.2) * scale,
+        math.pow(double(c.b) / 255, 2.2) * scale]
+end
+private function send_sky()
+    var s = current_sky
+    if s == null do
+        nat.ap_sky([0.0], 1)
+        return
+    end
+    var b = s.brightness
+    double[] v = [1.0]
+    v.extend(light_of(s.zenith, b))
+    v.extend(light_of(s.horizon, b))
+    v.extend(light_of(s.ground, b))
+    v.extend(light_of(s.glow, b))
+    var toward = s.toward_sun.normalized()
+    v.extend([toward.x, toward.y, toward.z])
+    v.extend(light_of(s.sun_color, s.sun_brightness * b))
+    v.push(s.sun_size)
+    v.extend(light_of(s.moon_color, s.moon_brightness * b))
+    v.push(s.moon_size)
+    v.extend([math.clamp(s.clouds, 0.0, 1.0), math.clamp(s.cloud_opacity, 0.0, 1.0), s.cloud_scale,
+        s.cloud_speed])
+    v.extend([0.12, math.max(s.cloud_softness, 0.01), double(math.clamp(s.cloud_detail, 1, 6)), 0.0])
+    v.extend(light_of(s.cloud_color, b))
+    v.push(s.stars)
+    v.push(s.light)
+    nat.ap_sky(v, v.length)
+end
+
+# --- Effects ---------------------------------------------------------------------------------
+
+const int TONEMAP_NONE = 0
+const int TONEMAP_ACES = 1
+const int TONEMAP_FILMIC = 2
+const int TONEMAP_REINHARD = 3
+const int TONEMAP_AGX = 4
+
+# Post-processing for 3D: while an Effects is in use, each begin_3d ... end_3d is drawn as
+# light (brighter than white where the sun and glowing things are) and then made into the
+# screen's picture with these effects. Every field can change at any time; 0 turns an effect
+# off. `Effects.preset(name)` starts from a finished look ("realistic", "vibrant",
+# "cinematic", "dreamy", "noir", "retro").
+#
+#     var fx = ap.Effects.preset("vibrant")
+#     fx.sunrays = 0.8
+#     ap.use_effects(fx)
+#
+# The background is the color of the last clear() (or the sky), toned like the rest, and the
+# picture covers whatever 2D was drawn before begin_3d; 2D drawn after end_3d (the HUD) is
+# not affected.
+class Effects
+    # The picture: exposure multiplies the light, a tone curve (TONEMAP_ACES, FILMIC, AGX,
+    # REINHARD, or NONE) fits it to the screen, then the grade: contrast, saturation, vibrance
+    # (saturation for dull colors), warmth (-1 blue to 1 orange).
+    double exposure = 1
+    # Eye adaptation: how much (0 to 1) exposure follows how bright the view is, brightening
+    # dark scenes (night, caves) and calming bright ones, over about 1 / `adaptation` seconds.
+    double auto_exposure = 0
+    double adaptation = 1.5
+    int tonemap = TONEMAP_ACES
+    double contrast = 1
+    double saturation = 1
+    double vibrance = 0
+    double warmth = 0
+    # Split toning: dark parts tinted toward one color and bright ones toward another, by `split`.
+    Color shadow_tint = WHITE
+    Color highlight_tint = WHITE
+    double split = 0
+    # Bloom: light brighter than `bloom_threshold` glows around itself, `bloom_spread` wide.
+    double bloom = 0.4
+    double bloom_threshold = 1
+    double bloom_spread = 1
+    # Sun rays: the bright sky around the sun streams out past what blocks it.
+    double sunrays = 0
+    double sunray_length = 0.9
+    double sunray_decay = 0.965
+    # Volumetric light: sunlight scattered by the air, in beams where the shadow map lets it
+    # through (with shadows on; everywhere without them). The air is `fog_density` thick at
+    # `fog_base` height and thins by `fog_falloff` per unit above it, up to `volumetric_far`
+    # away; `scatter` (-1 to 1) sends more of the light onward toward the eye looking at the sun.
+    double volumetric = 0
+    double fog_density = 0.01
+    double fog_falloff = 0.08
+    double fog_base = 0
+    double volumetric_far = 60
+    double scatter = 0.6
+    int volumetric_steps = 24
+    # Ambient occlusion: creases, corners, and contact darkened, within `ao_radius` units.
+    double ao = 0
+    double ao_radius = 0.6
+    # Haze: distance fades into the sky's color (or `haze_color`), thicker low down.
+    double haze = 0
+    double haze_falloff = 0.05
+    double haze_base = 0
+    Color? haze_color = null
+    # Depth of field: things away from `focus` units (0: what the middle of the view shows)
+    # blur up to `depth_of_field` pixels, fully at `focus_range` units off.
+    double depth_of_field = 0
+    double focus = 0
+    double focus_range = 10
+    # The lens: dark corners, film grain, color fringes toward the edges, sharpening, and
+    # smoothed (antialiased) edges.
+    double vignette = 0
+    double grain = 0
+    double aberration = 0
+    double sharpen = 0
+    bool smooth_edges = true
+
+    # A finished look: "realistic", "vibrant" (saturated, warm, with strong sun rays, as
+    # shader packs for block games look), "cinematic", "dreamy", "noir", or "retro".
+    static function preset(string name) returns Effects
+        var fx = Effects()
+        match name
+            case "realistic" do
+                fx.auto_exposure = 0.6
+                fx.exposure = 1.05
+                fx.bloom = 0.25
+                fx.bloom_threshold = 1.2
+                fx.sunrays = 0.35
+                fx.volumetric = 0.5
+                fx.ao = 0.8
+                fx.haze = 0.012
+                fx.saturation = 1.05
+                fx.warmth = 0.05
+                fx.vignette = 0.2
+                fx.sharpen = 0.15
+            case "vibrant" do
+                fx.auto_exposure = 0.6
+                fx.exposure = 1.1
+                fx.contrast = 1.08
+                fx.saturation = 1.22
+                fx.vibrance = 0.3
+                fx.warmth = 0.15
+                fx.shadow_tint = Color(200, 214, 255)
+                fx.highlight_tint = Color(255, 236, 205)
+                fx.split = 0.35
+                fx.bloom = 0.5
+                fx.bloom_threshold = 0.9
+                fx.sunrays = 0.7
+                fx.volumetric = 0.7
+                fx.ao = 1
+                fx.haze = 0.006
+                fx.vignette = 0.3
+                fx.sharpen = 0.2
+            case "cinematic" do
+                fx.auto_exposure = 0.5
+                fx.tonemap = TONEMAP_AGX
+                fx.exposure = 1.25
+                fx.contrast = 1.12
+                fx.saturation = 0.92
+                fx.shadow_tint = Color(170, 210, 220)
+                fx.highlight_tint = Color(255, 215, 175)
+                fx.split = 0.5
+                fx.bloom = 0.35
+                fx.sunrays = 0.4
+                fx.volumetric = 0.5
+                fx.ao = 0.8
+                fx.haze = 0.015
+                fx.depth_of_field = 8
+                fx.vignette = 0.45
+                fx.grain = 0.25
+                fx.aberration = 0.4
+            case "dreamy" do
+                fx.auto_exposure = 0.5
+                fx.tonemap = TONEMAP_FILMIC
+                fx.exposure = 1.3
+                fx.contrast = 0.92
+                fx.saturation = 1.1
+                fx.warmth = 0.2
+                fx.highlight_tint = Color(255, 220, 235)
+                fx.split = 0.3
+                fx.bloom = 1.1
+                fx.bloom_threshold = 0.6
+                fx.bloom_spread = 1.5
+                fx.sunrays = 0.8
+                fx.volumetric = 0.6
+                fx.haze = 0.02
+                fx.vignette = 0.2
+            case "noir" do
+                fx.tonemap = TONEMAP_FILMIC
+                fx.exposure = 1.2
+                fx.saturation = 0
+                fx.contrast = 1.3
+                fx.bloom = 0.3
+                fx.ao = 1
+                fx.volumetric = 0.7
+                fx.vignette = 0.6
+                fx.grain = 0.4
+            case "retro" do
+                fx.tonemap = TONEMAP_REINHARD
+                fx.exposure = 1.4
+                fx.saturation = 1.3
+                fx.contrast = 1.1
+                fx.bloom = 0.6
+                fx.aberration = 1.2
+                fx.grain = 0.3
+                fx.vignette = 0.35
+                fx.smooth_edges = false
+            else do
+                throw ValueError("no effects preset '{name}' (there are realistic, vibrant, " +
+                    "cinematic, dreamy, noir, and retro)")
+        end
+        return fx
+    end
+    # Use these effects from now on (the same as use_effects(this)).
+    function use()
+        use_effects(this)
+    end
+end
+private Effects? current_effects = null
+# Draws 3D through effects from now on; null (or no_effects) draws it directly again.
+function use_effects(Effects? effects)
+    current_effects = effects
+    send_effects()
+end
+function no_effects()
+    use_effects(null)
+end
+# The effects in use, if any.
+function effects() returns Effects?
+    return current_effects
+end
+private function send_effects()
+    var e = current_effects
+    if e == null do
+        nat.ap_effects([0.0], 1)
+        return
+    end
+    double[] v = [1.0, e.exposure, double(e.tonemap), e.contrast, e.saturation, e.vibrance,
+        e.warmth]
+    v.extend(light_of(e.shadow_tint, 1))
+    v.extend(light_of(e.highlight_tint, 1))
+    v.extend([e.split, e.bloom, e.bloom_threshold, e.bloom_spread, e.sunrays, e.sunray_length,
+        e.sunray_decay, e.volumetric, e.fog_density, e.volumetric_far, e.scatter, e.fog_falloff,
+        e.fog_base, double(e.volumetric_steps), e.ao, e.ao_radius, e.haze, e.haze_falloff,
+        e.haze_base])
+    var haze = e.haze_color
+    if haze == null do
+        v.extend([-1.0, 0.0, 0.0])
+    else do
+        v.extend(light_of(haze, 1))
+    end
+    v.extend([e.depth_of_field, e.focus, e.focus_range, e.vignette, e.grain, e.aberration,
+        e.sharpen, 1.0 if e.smooth_edges else 0.0, e.auto_exposure, e.adaptation])
+    nat.ap_effects(v, v.length)
+end
+# --- Passes ----------------------------------------------------------------------------------
+
+# Post-processing written by the program (Vernier is built on these). With capture on, 3D drawing
+# goes into a picture of the light (linear, brighter than white where it is), its depth, and
+# what each pixel's surface is: its mark, normal, roughness, and metalness. end_3d leaves them
+# there, and passes read them and write into buffers or onto the screen:
+#
+#     ap.capture(true)
+#     var tint = ap.Pass("vec4 pass(vec2 uv) { vec3 c = texture(u_scene, uv).rgb; " +
+#         "return vec4(pow(c / (c + 1.0), vec3(1.0 / 2.2)) * u_color, 1.0); }")
+#     tint.set_vec3("u_color", ap.Vec3(1, 0.9, 0.8))
+#     ...
+#     ap.end_3d()
+#     tint.run()                   # onto the window (or the canvas drawn to)
+#
+# A pass defines `vec4 pass(vec2 uv)` in GLSL. It is given u_scene, u_depth, u_info, the
+# shadow map, and u_input0 to u_input7 (see Pass.input); u_resolution and u_texel of what it
+# writes, u_scene_size; u_time, u_delta, u_frame; the camera (u_viewproj, u_inverse, u_view,
+# u_projection, u_previous_viewproj, u_eye, u_near, u_far); the sun (u_toward_sun, u_sun_light);
+# the sky (sky_at_direction(d, clouds, discs)); and helpers: depth_at, sky_at, world_at,
+# ray_at, linear_depth, view_depth, distance_at, normal_at, mark_at, rough_at, metal_at,
+# project, previous_uv, sunlit_at, luma, ign, hash12, hash22.
+
+# Whether 3D drawing is captured for passes (instead of going to the target, or through
+# Effects).
+function capture(bool on)
+    nat.ap_capture(on)
+end
+function capturing() returns bool
+    return nat.ap_capturing()
+end
+# The size of the captured picture, in pixels (0 before the first capture).
+function scene_size() returns Vec2
+    return Vec2(double(nat.ap_scene_width()), double(nat.ap_scene_height()))
+end
+# Marks what 3D drawing draws from now on (1 to 255; 0 for unmarked), so passes can treat it
+# differently: keep the hero sharp, pixelate only the sign, outline only the enemies.
+function mark(int id)
+    nat.ap_mark(id)
+end
+function current_mark() returns int
+    return nat.ap_current_mark()
+end
+# Calls `callback` after every end_3d while capturing (and not from inside it); null removes it.
+# Vernier uses it to run its passes.
+function after_3d((function() returns void)? callback)
+    after_3d_hooks.clear()
+    if callback != null do
+        after_3d_hooks[0] = callback
+    end
+end
+# (A map, holding at most one, as a module variable cannot be declared with a function type.)
+private map<int, function() returns void> after_3d_hooks = {}
+private bool in_after_3d = false
+
+const int BUFFER_COLOR = 0
+const int BUFFER_HDR = 1
+const int BUFFER_FLOAT = 2
+
+# A picture passes write and read: 8 bits a channel (BUFFER_COLOR), half floats for light
+# brighter than white (BUFFER_HDR), or full floats (BUFFER_FLOAT). `smooth` filters it when
+# read between texels; `mipmaps` keeps smaller versions (made by update_mipmaps()), read with
+# textureLod.
+class Buffer
+    readonly int id
+    readonly int format
+    private int session = 0
+
+    constructor(int width, int height, int format = BUFFER_HDR, bool smooth = true,
+            bool mipmaps = false)
+        this.id = nat.ap_buffer_create(width, height, format, smooth, mipmaps)
+        this.format = format
+        this.session = nat.ap_session()
+    end
+    destructor
+        this.free()
+    end
+    function free()
+        if this.session != 0 and this.session == nat.ap_session() do
+            nat.ap_buffer_free(this.id)
+        end
+        this.session = 0
+    end
+    function width() returns int
+        return nat.ap_buffer_width(this.id)
+    end
+    function height() returns int
+        return nat.ap_buffer_height(this.id)
+    end
+    # Changes its size, clearing it (nothing happens when the size is the same).
+    function resize(int width, int height)
+        nat.ap_buffer_resize(this.id, math.max(width, 1), math.max(height, 1))
+    end
+    function clear(double r = 0, double g = 0, double b = 0, double a = 0)
+        nat.ap_buffer_clear(this.id, r, g, b, a)
+    end
+    function update_mipmaps()
+        nat.ap_buffer_mipmaps(this.id)
+    end
+    # A texel's four channels, read back (slow; for tests and tiny buffers). y counts up from
+    # the bottom.
+    function pixel(int x, int y) returns double[]
+        return [nat.ap_buffer_pixel(this.id, x, y, 0), nat.ap_buffer_pixel(this.id, x, y, 1),
+            nat.ap_buffer_pixel(this.id, x, y, 2), nat.ap_buffer_pixel(this.id, x, y, 3)]
+    end
+end
+
+# For Pass.run: what the pass writes replaces what was there (the other BLEND_ modes mix).
+const int BLEND_REPLACE = -1
+
+# A full-screen pass: GLSL defining `vec4 pass(vec2 uv)` (see capture()). Its uniforms are set
+# by name and keep their values between runs.
+class Pass
+    readonly int id
+    private int session = 0
+
+    constructor(string source)
+        this.id = nat.ap_pass_create(source)
+        this.session = nat.ap_session()
+    end
+    destructor
+        this.free()
+    end
+    function free()
+        if this.session != 0 and this.session == nat.ap_session() do
+            nat.ap_pass_free(this.id)
+        end
+        this.session = 0
+    end
+    function set(string name, double value)
+        nat.ap_pass_set(this.id, name, 1, value, 0, 0, 0)
+    end
+    function set_int(string name, int value)
+        nat.ap_pass_set_int(this.id, name, value)
+    end
+    function set_bool(string name, bool value)
+        nat.ap_pass_set_int(this.id, name, 1 if value else 0)
+    end
+    function set_vec2(string name, Vec2 value)
+        nat.ap_pass_set(this.id, name, 2, value.x, value.y, 0, 0)
+    end
+    function set_vec3(string name, Vec3 value)
+        nat.ap_pass_set(this.id, name, 3, value.x, value.y, value.z, 0)
+    end
+    function set_vec4(string name, double x, double y, double z, double w)
+        nat.ap_pass_set(this.id, name, 4, x, y, z, w)
+    end
+    # A color as linear light (as the scene is), or as it is on screen with `linear` false.
+    function set_color(string name, Color value, bool linear = true)
+        var c = [double(value.r) / 255, double(value.g) / 255, double(value.b) / 255]
+        if linear do
+            c = [math.pow(c[0], 2.2), math.pow(c[1], 2.2), math.pow(c[2], 2.2)]
+        end
+        nat.ap_pass_set(this.id, name, 4, c[0], c[1], c[2], double(value.a) / 255)
+    end
+    function set_matrix(string name, Mat4 value)
+        nat.ap_pass_set_matrix(this.id, name, value)
+    end
+    # An array uniform (`float a[n]`, `vec2`, `vec3`, or `vec4`, by `components`) from numbers.
+    function set_array(string name, int components, double[] values)
+        nat.ap_pass_set_array(this.id, name, components, values, values.length)
+    end
+    # What u_input<slot> (0 to 7) reads.
+    function input(int slot, Buffer buffer)
+        nat.ap_pass_input(this.id, slot, 1, buffer.id)
+    end
+    function input_texture(int slot, Texture texture)
+        nat.ap_pass_input(this.id, slot, 2, texture.id)
+    end
+    function input_scene(int slot)
+        nat.ap_pass_input(this.id, slot, 3, 0)
+    end
+    function input_none(int slot)
+        nat.ap_pass_input(this.id, slot, 0, 0)
+    end
+    # Runs over all of `into`, or over the current target (the window or a canvas) when null.
+    # A pass cannot read the buffer it writes.
+    function run(Buffer? into = null, int blend = BLEND_REPLACE)
+        var target = 0
+        if into != null do
+            target = into.id
+        end
+        var mode = 0
+        if blend == BLEND_ADD do
+            mode = 1
+        else if blend == BLEND_ALPHA or blend == BLEND_PREMULTIPLIED do
+            mode = 2
+        else if blend == BLEND_MULTIPLY do
+            mode = 3
+        end
+        nat.ap_pass_run(this.id, target, mode)
+    end
+end
+
 function wireframe(bool on)
     nat.ap_wireframe(on)
 end
@@ -2773,6 +3414,2441 @@ class Body
     end
 end
 
+# --- Navigation ------------------------------------------------------------------------------
+
+# Where things can walk in a World, for finding paths around walls and over floors: a grid of
+# cells `cell` units square over the box from `low` to `high`, holding every floor a walker
+# fits on (an upright capsule `radius` wide and `height` tall, stepping over anything lower
+# than `step`, standing on slopes up to `slope` degrees). Stacked floors, bridges, ramps,
+# stairs, and the tops of crates all count; floors are linked to their neighbors when a
+# walker could step between them. Build it once (it takes a moment for a large level), and
+# again with rebuild() when the World changes.
+#
+#     var nav = ap.NavGrid(level, ap.Vec3(-30, -1, -30), ap.Vec3(30, 10, 30))
+#     var path = nav.find(enemy.position, player.position)
+#     if path.found() do
+#         ...path.points...                      # from the enemy to the player
+#     end
+#
+# PathFollower does the walking: it asks for paths as the goal moves and says which way to go.
+# Navigation needs no window (a game server can find paths), except to draw.
+class NavGrid
+    readonly int id
+    readonly World world
+    readonly double cell
+    readonly double radius
+    readonly double height
+    private bool live = true
+
+    constructor(World world, Vec3 low, Vec3 high, double cell = 0.5, double radius = 0.4,
+            double height = 1.8, double step = 0.35, double slope = 45)
+        this.world = world
+        this.cell = cell
+        this.radius = radius
+        this.height = height
+        this.id = nat.ap_nav_new(world.id, low.x, low.y, low.z, high.x, high.y, high.z, cell,
+            radius, height, step, slope)
+    end
+    destructor
+        this.free()
+    end
+    function free()
+        if this.live do
+            nat.ap_nav_free(this.id)
+        end
+        this.live = false
+    end
+    # Builds it again from the World as it is now (a door opened, a bridge fell). Costs set
+    # with cost() and block() are cleared.
+    function rebuild()
+        nat.ap_nav_rebuild(this.id)
+    end
+    # How many places to stand it holds (a cell with two floors counts two).
+    function count() returns int
+        return nat.ap_nav_count(this.id)
+    end
+    # A path from one point to another. With `smooth` (the default), it goes straight
+    # wherever it can, turning only at corners; without, it visits every cell. When the goal
+    # can't be reached, it leads as near as it can get (found() is false) unless `partial`
+    # is false, when it is empty.
+    function find(Vec3 from, Vec3 to, bool smooth = true, bool partial = true) returns Path
+        var count = nat.ap_nav_find(this.id, from.x, from.y, from.z, to.x, to.y, to.z, smooth,
+            partial)
+        Vec3[] points = []
+        for i in 0..<count do
+            points.push(Vec3(nat.ap_nav_point(this.id, i, 0), nat.ap_nav_point(this.id, i, 1),
+                nat.ap_nav_point(this.id, i, 2)))
+        end
+        return Path(points, count > 0 and nat.ap_nav_reached(this.id))
+    end
+    # Whether a walker can stand at a point (its feet there, give or take a step).
+    function walkable(Vec3 at) returns bool
+        return nat.ap_nav_walkable(this.id, at.x, at.y, at.z)
+    end
+    # The nearest place to stand, within `within` units, or null.
+    function nearest(Vec3 at, double within = 3) returns Vec3?
+        if not nat.ap_nav_nearest(this.id, at.x, at.y, at.z, within) do
+            return null
+        end
+        return Vec3(nat.ap_nav_result(0), nat.ap_nav_result(1), nat.ap_nav_result(2))
+    end
+    # Makes the floors in a box cost more to cross (2 is twice as far: paths go around unless
+    # the way around is longer), or less (0.5: roads). 1 is normal.
+    function cost(Vec3 low, Vec3 high, double cost)
+        nat.ap_nav_cost(this.id, low.x, low.y, low.z, high.x, high.y, high.z,
+            math.max(cost, 0.01))
+    end
+    # Closes the floors in a box to paths (a locked door, a fire), until cost() or rebuild()
+    # opens them again.
+    function block(Vec3 low, Vec3 high)
+        nat.ap_nav_cost(this.id, low.x, low.y, low.z, high.x, high.y, high.z, -1)
+    end
+    # Draws a cross on every place to stand (red where blocked, orange where costly), or
+    # with `links` the links between them (between begin_3d and end_3d).
+    function draw(Color color = Color(80, 200, 255), bool links = false)
+        nat.ap_nav_draw(this.id, color.r, color.g, color.b, color.a, links)
+    end
+    function draw_debug(Color color = Color(80, 200, 255), bool links = false)
+        if debug_on do
+            this.draw(color, links)
+        end
+    end
+end
+
+# A way through a NavGrid: `points` from the start to the end, and whether it reaches the
+# goal (`complete`).
+class Path
+    Vec3[] points = []
+    bool complete = false
+    # Whether there is a way at all, to the goal.
+    function found() returns bool
+        return this.complete
+    end
+    # How far it is, along every turn.
+    function length() returns double
+        var total = 0.0
+        for i in 1..<this.points.length do
+            total += (this.points[i] - this.points[i - 1]).length()
+        end
+        return total
+    end
+    function draw(Color color = YELLOW)
+        for i in 1..<this.points.length do
+            var lift = Vec3(0, 0.08, 0)
+            line_3d(this.points[i - 1] + lift, this.points[i] + lift, color)
+        end
+    end
+end
+
+# Walks a NavGrid toward a goal that may move: each frame, direction() takes where the walker
+# is and where it wants to go, and gives the way to head (flat, length 1, or zero once there).
+# It asks for a new path every `repath` seconds, or at once when the goal moves more than
+# `moved` units; it turns toward the next corner once within `reach` of the last.
+#
+#     var follow = ap.PathFollower(nav)
+#     ...
+#     var way = follow.direction(enemy.position, player.position)
+#     enemy.velocity = ap.Vec3(way.x * 3, enemy.velocity.y, way.z * 3)
+#     enemy.update(level)
+class PathFollower
+    NavGrid nav
+    double repath = 0.5
+    double moved = 1
+    double reach = 0.35
+    # How close to the goal counts as there.
+    double arrive = 0.5
+    Path path = Path()
+    int next = 1
+    private Vec3 goal = Vec3(0, 0, 0)
+    private double since = 1e9
+    private bool started = false
+
+    # The way to head from `position` toward `goal`, along a path.
+    function direction(Vec3 position, Vec3 goal, double dt = -1) returns Vec3
+        var h = dt if dt >= 0 else delta()
+        this.since += h
+        if not this.started or this.since >= this.repath or (goal - this.goal).length() > this.moved do
+            this.path = this.nav.find(position, goal)
+            this.next = 1
+            this.goal = goal
+            this.since = 0
+            this.started = true
+        end
+        var points = this.path.points
+        if points.length < 2 do
+            return Vec3(0, 0, 0)
+        end
+        # Past the corners already reached (and any it has cut).
+        while this.next < points.length - 1 and flat_distance(position, points[this.next]) < this.reach do
+            this.next += 1
+        end
+        var target = points[this.next]
+        var last = this.next == points.length - 1
+        var gap = Vec3(target.x - position.x, 0, target.z - position.z)
+        if last and gap.length() < this.arrive do
+            return Vec3(0, 0, 0)
+        end
+        if gap.length() < 1e-6 do
+            return Vec3(0, 0, 0)
+        end
+        return gap.normalized()
+    end
+    # Whether it is at the goal (on a path that reaches it).
+    function arrived(Vec3 position) returns bool
+        return this.path.complete and this.path.points.length > 0 and
+            flat_distance(position, this.path.points[this.path.points.length - 1]) < this.arrive
+    end
+    # Forgets the path: the next direction() finds a new one.
+    function reset()
+        this.started = false
+    end
+    function draw(Color color = YELLOW)
+        this.path.draw(color)
+    end
+end
+private function flat_distance(Vec3 a, Vec3 b) returns double
+    var dx = a.x - b.x
+    var dz = a.z - b.z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+# --- Animation: rotations and curves ---------------------------------------------------------
+
+# A rotation of `degrees` around x, then y, then z: the way draw() turns things, and how clip
+# keys give a bone's turn.
+function euler(Vec3 degrees) returns Quat
+    var x = Quat.from_axis_angle(Vec3(1, 0, 0), degrees.x)
+    var y = Quat.from_axis_angle(Vec3(0, 1, 0), degrees.y)
+    var z = Quat.from_axis_angle(Vec3(0, 0, 1), degrees.z)
+    return z * y * x
+end
+# The degrees around x, then y, then z that make a rotation (the inverse of euler()).
+function euler_of(Quat rotation) returns Vec3
+    var m = rotation.normalized().to_matrix()
+    var sb = math.clamp(-m.m2, -1.0, 1.0)
+    var b = math.asin(sb)
+    double a = 0
+    double c = 0
+    if math.abs(sb) < 0.99999 do
+        a = math.atan2(m.m6, m.m10)
+        c = math.atan2(m.m1, m.m0)
+    else do
+        a = math.atan2(m.m4 * sb, m.m5)
+    end
+    var k = 180 / math.PI
+    return Vec3(a * k, b * k, c * k)
+end
+
+# How keys of a clip run into the next one. EASE_SMOOTH (the default) passes through every key
+# on a smooth curve, so motion flows instead of changing direction sharply at each key.
+const int EASE_SMOOTH = 0
+const int EASE_LINEAR = 1
+const int EASE_STEP = 2
+const int EASE_IN = 3
+const int EASE_OUT = 4
+const int EASE_IN_OUT = 5
+# Overshoots the next key and settles back: snappy, springy motion.
+const int EASE_BACK = 6
+const int EASE_ELASTIC = 7
+const int EASE_BOUNCE = 8
+private string[] ease_names = ["smooth", "linear", "step", "in", "out", "in_out", "back",
+    "elastic", "bounce"]
+# An easing curve from 0 to 1 as t goes from 0 to 1, by EASE_ kind (EASE_SMOOTH is the
+# smoothstep here; in clips it is a spline through the keys).
+function ease(int kind, double t) returns double
+    var x = math.clamp(t, 0.0, 1.0)
+    match kind
+        case EASE_LINEAR do
+            return x
+        case EASE_STEP do
+            return 1.0 if x >= 1 else 0.0
+        case EASE_IN do
+            return x * x * x
+        case EASE_OUT do
+            var u = 1 - x
+            return 1 - u * u * u
+        case EASE_IN_OUT do
+            return 4 * x * x * x if x < 0.5 else 1 - math.pow(-2 * x + 2, 3) / 2
+        case EASE_BACK do
+            var c = 1.70158
+            var u = x - 1
+            return 1 + (c + 1) * u * u * u + c * u * u
+        case EASE_ELASTIC do
+            if x <= 0 or x >= 1 do
+                return x
+            end
+            return math.pow(2, -10 * x) * math.sin((x * 10 - 0.75) * (2 * math.PI / 3)) + 1
+        case EASE_BOUNCE do
+            var n = 7.5625
+            var d = 2.75
+            if x < 1 / d do
+                return n * x * x
+            else if x < 2 / d do
+                var u = x - 1.5 / d
+                return n * u * u + 0.75
+            else if x < 2.5 / d do
+                var u = x - 2.25 / d
+                return n * u * u + 0.9375
+            end
+            var u = x - 2.625 / d
+            return n * u * u + 0.984375
+        else do
+            return x * x * (3 - 2 * x)
+    end
+end
+# The EASE_ kind with a name ("smooth", "linear", "step", "in", "out", "in_out", "back",
+# "elastic", "bounce").
+function ease_named(string name) returns int
+    var i = ease_names.index_of(name)
+    if i < 0 do
+        throw ValueError("no easing '{name}' (there are {", ".join(ease_names)})")
+    end
+    return i
+end
+
+# A value that follows a target like a weight on a spring: smooth starts and stops, a little
+# lag, and (with `damping` below 1) a bounce past the target before settling. `frequency` is
+# how many times a second it would swing. Stable at any frame rate.
+#
+#     var lean = ap.Spring(0, 4, 0.6)
+#     tilt = lean.update(turn_speed * 0.05)
+class Spring
+    double value = 0
+    double frequency = 3
+    double damping = 1
+    double velocity = 0
+
+    function update(double target, double dt = -1) returns double
+        var h = dt if dt >= 0 else delta()
+        var w = 2 * math.PI * this.frequency
+        var f = 1 + 2 * h * this.damping * w
+        var hw = h * w * w
+        var hhw = h * hw
+        var inverse = 1 / (f + hhw)
+        var x = (f * this.value + h * this.velocity + hhw * target) * inverse
+        this.velocity = (this.velocity + hw * (target - this.value)) * inverse
+        this.value = x
+        return x
+    end
+end
+# A Spring for positions and directions.
+class Spring3
+    Vec3 value = Vec3(0, 0, 0)
+    double frequency = 3
+    double damping = 1
+    Vec3 velocity = Vec3(0, 0, 0)
+
+    function update(Vec3 target, double dt = -1) returns Vec3
+        var h = dt if dt >= 0 else delta()
+        var w = 2 * math.PI * this.frequency
+        var f = 1 + 2 * h * this.damping * w
+        var hw = h * w * w
+        var hhw = h * hw
+        var inverse = 1 / (f + hhw)
+        var x = (this.value * f + this.velocity * h + target * hhw) * inverse
+        this.velocity = (this.velocity + (target - this.value) * hw) * inverse
+        this.value = x
+        return x
+    end
+end
+
+# --- Animation: poses ------------------------------------------------------------------------
+
+# A pose of a rig: each bone's turn, move, and scale relative to its rest pose (so an empty
+# pose is the rest pose). `keyed` marks the bones something has set, so layers change only
+# those. Animators and clips fill poses; Rig.pose is the one that is drawn.
+class Pose
+    Vec3[] moves = []
+    Quat[] turns = []
+    Vec3[] scales = []
+    bool[] keyed = []
+
+    constructor(int bones = 0)
+        this.resize(bones)
+    end
+    function resize(int bones)
+        while this.turns.length < bones do
+            this.moves.push(Vec3(0, 0, 0))
+            this.turns.push(Quat())
+            this.scales.push(Vec3(1, 1, 1))
+            this.keyed.push(false)
+        end
+    end
+    function size() returns int
+        return this.turns.length
+    end
+    # Back to the rest pose.
+    function reset()
+        for i in 0..<this.turns.length do
+            this.moves[i] = Vec3(0, 0, 0)
+            this.turns[i] = Quat()
+            this.scales[i] = Vec3(1, 1, 1)
+            this.keyed[i] = false
+        end
+    end
+    function copy_from(Pose other)
+        this.resize(other.size())
+        for i in 0..<other.size() do
+            this.moves[i] = other.moves[i]
+            this.turns[i] = other.turns[i]
+            this.scales[i] = other.scales[i]
+            this.keyed[i] = other.keyed[i]
+        end
+    end
+    # Moves this pose toward another by `weight` (0 to 1): every bone, or only those `mask`
+    # marks, and with `only_keyed` only those the other pose sets.
+    function blend(Pose other, double weight, bool[]? mask = null, bool only_keyed = false)
+        if weight <= 0 do
+            return
+        end
+        var w = math.min(weight, 1.0)
+        var n = math.min(this.size(), other.size())
+        for i in 0..<n do
+            if mask != null and not mask[i] do
+                continue
+            end
+            if only_keyed and not other.keyed[i] do
+                continue
+            end
+            this.moves[i] = this.moves[i].lerp(other.moves[i], w)
+            this.turns[i] = this.turns[i].slerp(other.turns[i], w)
+            this.scales[i] = this.scales[i].lerp(other.scales[i], w)
+            this.keyed[i] = this.keyed[i] or other.keyed[i]
+        end
+    end
+    # Adds another pose on top of this one by `weight`: its turns turn further and its moves
+    # move further (a breath, a flinch, a lean over whatever plays).
+    function add(Pose other, double weight, bool[]? mask = null)
+        if weight <= 0 do
+            return
+        end
+        var n = math.min(this.size(), other.size())
+        for i in 0..<n do
+            if (mask != null and not mask[i]) or not other.keyed[i] do
+                continue
+            end
+            this.moves[i] = this.moves[i] + other.moves[i] * weight
+            this.turns[i] = (this.turns[i] * Quat().slerp(other.turns[i], weight)).normalized()
+            this.keyed[i] = true
+        end
+    end
+end
+
+# --- Animation: rigs -------------------------------------------------------------------------
+
+# A bone of a Rig: where it rests relative to its parent, and (after the rig is solved) where
+# it is in the rig: `at`, `facing`, and `global` (with scale).
+class Bone
+    readonly string name
+    readonly int index
+    readonly int parent
+    Vec3 rest_position
+    Quat rest_turn
+    Vec3 rest_scale = Vec3(1, 1, 1)
+    # The end of the bone, from its origin in its own space: its first child's place unless
+    # set. Dangling chains and drawn bones use it.
+    Vec3 tip = Vec3(0, 0, 0)
+    Vec3 at = Vec3(0, 0, 0)
+    Quat facing = Quat()
+    Mat4 global = Mat4()
+end
+# Something drawn with a bone: a mesh or a model, offset from the bone.
+class Part
+    int bone
+    Mesh? mesh
+    Model? model
+    Material? material
+    Mat4 offset
+    Color tint
+    string name
+end
+# A sphere (or a capsule, with an `end`) moving with a bone, that dangling chains and capes
+# stay out of.
+class Collider
+    int bone
+    double radius
+    Vec3 start
+    Vec3 finish
+end
+private class Dangle
+    int[] bones
+    double stiffness
+    double damping
+    double gravity
+    Vec3[] points = []
+    Vec3[] previous = []
+    double last_dt = 0
+    # The turns as animated, and as the swing left them: when nothing poses the rig between
+    # frames, the next swing starts again from the animated ones.
+    Quat[] animated = []
+    Quat[] written = []
+end
+private class Cape
+    Cloth cloth
+    int bone
+    Vec3 left
+    Vec3 right
+    bool placed = false
+end
+
+# A skeleton of bones with parts drawn on them, posed by clips, animators, and procedural
+# tools (reach, look_at), with secondary motion: dangling chains (hair, tails, ears) and
+# cloth (capes) that lag, swing, and settle as the character moves. Build one in code, take
+# one from a model (from_model), or start from humanoid().
+#
+#     var rig = ap.Rig()
+#     rig.bone("body", "", ap.Vec3(0, 1, 0))
+#     rig.bone("head", "body", ap.Vec3(0, 0.6, 0))
+#     rig.part("body", ap.capsule(0.3, 1.2), clay)
+#     rig.part("head", ap.sphere(0.25), clay, ap.Vec3(0, 0.2, 0))
+#     ...
+#     rig.place(position, heading)
+#     rig.look_at(["head"], player)
+#     rig.simulate()
+#     rig.draw()
+#
+# Bones face +z and stand up +y at rest unless given a rotation; turns in clips are relative
+# to the rest pose, in degrees around x, y, and z.
+class Rig
+    Bone[] bones = []
+    Part[] parts = []
+    Collider[] colliders = []
+    # The pose drawn: what animators and clips write, and procedural tools adjust.
+    Pose pose = Pose(0)
+    # Where the rig is in the world (see place()).
+    Mat4 placement = Mat4()
+    # Wind for dangling chains, as an acceleration.
+    Vec3 wind = Vec3(0, 0, 0)
+    # For a rig from a model: the bone of each of the model's nodes.
+    int[] model_nodes = []
+    private map<string, int> names = {}
+    private Dangle[] dangles = []
+    private Cape[] capes = []
+
+    # Adds a bone `offset` from its parent ("" for a root), turned by `rotation` degrees at
+    # rest. Parents come before their children.
+    function bone(string name, string parent = "", Vec3 offset = Vec3(0, 0, 0),
+            Vec3 rotation = Vec3(0, 0, 0)) returns Bone
+        if name in this.names do
+            throw ValueError("the rig already has a bone '{name}'")
+        end
+        var up = -1 if parent == "" else this.index(parent)
+        var b = Bone(name, this.bones.length, up, offset, euler(rotation))
+        this.names[name] = b.index
+        this.bones.push(b)
+        this.pose.resize(this.bones.length)
+        if up >= 0 and this.bones[up].tip == Vec3(0, 0, 0) do
+            this.bones[up].tip = offset
+        end
+        return b
+    end
+    function has(string name) returns bool
+        return name in this.names
+    end
+    function index(string name) returns int
+        if not (name in this.names) do
+            throw ValueError("the rig has no bone '{name}'")
+        end
+        return this.names[name]
+    end
+    function find(string name) returns Bone
+        return this.bones[this.index(name)]
+    end
+    function bone_names() returns string[]
+        string[] found = []
+        for b in this.bones do
+            found.push(b.name)
+        end
+        return found
+    end
+    # The bones from `name` down (it and everything attached below it), as a mask for layers.
+    function below(string name) returns bool[]
+        bool[] mask = []
+        var top = this.index(name)
+        for b in this.bones do
+            var p = b.index
+            var inside = false
+            while p >= 0 do
+                if p == top do
+                    inside = true
+                    break
+                end
+                p = this.bones[p].parent
+            end
+            mask.push(inside)
+        end
+        return mask
+    end
+    # Draws a mesh with a bone, placed `offset` from it, turned by `rotation` degrees, scaled
+    # by `size`. Several parts can share a bone.
+    function part(string bone, Mesh mesh, Material? material = null, Vec3 offset = Vec3(0, 0, 0),
+            Vec3 rotation = Vec3(0, 0, 0), Vec3 size = Vec3(1, 1, 1), Color tint = WHITE,
+            string name = "")
+        this.parts.push(Part(this.index(bone), mesh, null, material, transform(offset, rotation,
+            size), tint, name))
+    end
+    # Draws a model with a bone (a sword in a hand, a hat on a head).
+    function attach(string bone, Model model, Vec3 offset = Vec3(0, 0, 0),
+            Vec3 rotation = Vec3(0, 0, 0), Vec3 size = Vec3(1, 1, 1), Color tint = WHITE,
+            string name = "")
+        this.parts.push(Part(this.index(bone), null, model, null, transform(offset, rotation,
+            size), tint, name))
+    end
+    # Takes away the parts with a name (or every part of a bone, given its name).
+    function remove_parts(string name)
+        Part[] kept = []
+        var bone = this.names[name] if name in this.names else -1
+        for p in this.parts do
+            if p.name != name and p.bone != bone do
+                kept.push(p)
+            end
+        end
+        this.parts = kept
+    end
+    # A sphere (or capsule from `start` to `finish`) with a bone, in the bone's space, that
+    # dangling chains and capes keep out of.
+    function collider(string bone, double radius, Vec3 start = Vec3(0, 0, 0),
+            Vec3? finish = null)
+        this.colliders.push(Collider(this.index(bone), radius, start, finish otherwise start))
+    end
+
+    # Where the rig stands: at `position`, turned `heading` degrees around y (0 faces +z),
+    # `size` times as large.
+    function place(Vec3 position, double heading = 0, double size = 1)
+        this.placement = transform(position, Vec3(0, heading, 0), Vec3(size, size, size))
+    end
+    # Back to the rest pose.
+    function rest()
+        this.pose.reset()
+    end
+    # Works out where every bone is from the pose. Tools that read bones call it themselves.
+    function solve()
+        for b in this.bones do
+            var i = b.index
+            var position = b.rest_position + this.pose.moves[i]
+            var turn = (b.rest_turn * this.pose.turns[i]).normalized()
+            var s = this.pose.scales[i]
+            var scale = Vec3(b.rest_scale.x * s.x, b.rest_scale.y * s.y, b.rest_scale.z * s.z)
+            var local = Mat4.translation(position) * turn.to_matrix() * Mat4.scaling(scale)
+            if b.parent < 0 do
+                b.global = local
+                b.at = position
+                b.facing = turn
+            else do
+                var up = this.bones[b.parent]
+                b.global = up.global * local
+                b.at = up.global.transform_point(position)
+                b.facing = (up.facing * turn).normalized()
+            end
+        end
+    end
+    # Where a bone is in the world, as a matrix.
+    function matrix(string name) returns Mat4
+        this.solve()
+        return this.placement * this.bones[this.index(name)].global
+    end
+    # A point in a bone's space, in the world (its origin unless `local` is given).
+    function position(string name, Vec3 local = Vec3(0, 0, 0)) returns Vec3
+        this.solve()
+        return (this.placement * this.bones[this.index(name)].global).transform_point(local)
+    end
+    # Which way a bone's own axis points in the world (+z, forward, unless given).
+    function direction(string name, Vec3 axis = Vec3(0, 0, 1)) returns Vec3
+        this.solve()
+        var b = this.bones[this.index(name)]
+        return this.placement.transform_direction(b.facing.rotate(axis)).normalized()
+    end
+    private function to_rig(Vec3 world) returns Vec3
+        return this.placement.inverted().transform_point(world)
+    end
+    private function rig_direction(Vec3 world) returns Vec3
+        return this.placement.inverted().transform_direction(world)
+    end
+    # Sets a bone's rotation in the rig, keeping the rest of its pose.
+    private function set_facing(int i, Quat facing)
+        var b = this.bones[i]
+        var parent = Quat() if b.parent < 0 else this.bones[b.parent].facing
+        var local = parent.inverted() * facing
+        this.pose.turns[i] = (b.rest_turn.inverted() * local).normalized()
+        this.pose.keyed[i] = true
+    end
+
+    # Turns a bone further by `degrees` (around x, y, z in its own space), on top of its pose:
+    # a nod, a lean, an aim offset.
+    function turn(string name, Vec3 degrees, double weight = 1)
+        var i = this.index(name)
+        this.pose.turns[i] = (this.pose.turns[i] * Quat().slerp(euler(degrees), weight)).normalized()
+        this.pose.keyed[i] = true
+    end
+    # Moves a bone further by `offset` (in its parent's space).
+    function shift(string name, Vec3 offset)
+        var i = this.index(name)
+        this.pose.moves[i] = this.pose.moves[i] + offset
+        this.pose.keyed[i] = true
+    end
+    # Turns a chain of bones (a spine and neck and head, say) so the last one's `forward`
+    # axis points at a point in the world, sharing the turn among them so it looks natural;
+    # at most `limit` degrees in all, and `weight` of the way (0 to 1).
+    #
+    #     rig.look_at(["chest", "neck", "head"], player.position, 1, ap.Vec3(0, 0, 1), 70)
+    function look_at(string[] chain, Vec3 target, double weight = 1,
+            Vec3 forward = Vec3(0, 0, 1), double limit = 80)
+        if weight <= 0 or chain.length == 0 do
+            return
+        end
+        this.solve()
+        var last = this.bones[this.index(chain[chain.length - 1])]
+        var looking = last.facing.rotate(forward).normalized()
+        var wanted = (this.to_rig(target) - last.at).normalized()
+        if wanted.length() < 1e-6 do
+            return
+        end
+        var turn = Quat.between(looking, wanted)
+        var angle = turn.angle()
+        if angle > limit and angle > 1e-6 do
+            turn = Quat().slerp(turn, limit / angle)
+        end
+        turn = Quat().slerp(turn, math.min(weight, 1.0))
+        var share = Quat().slerp(turn, 1.0 / double(chain.length))
+        for name in chain do
+            var i = this.index(name)
+            this.solve()
+            this.set_facing(i, (share * this.bones[i].facing).normalized())
+        end
+        this.solve()
+    end
+    # Turns one bone so its `forward` axis points at a point (a turret, an eye).
+    function aim(string name, Vec3 target, double weight = 1, Vec3 forward = Vec3(0, 0, 1),
+            double limit = 180)
+        this.look_at([name], target, weight, forward, limit)
+    end
+    # Two-bone inverse kinematics: bends `upper` and `lower` (a thigh and shin, an upper arm
+    # and forearm) so the end of the chain, `last`, reaches a point in the world, with the
+    # middle joint (knee, elbow) bending toward `pole` when given. The last bone keeps the
+    # rotation it had, so a planted foot stays flat. Returns whether the point was in reach.
+    #
+    #     rig.reach("thigh_l", "shin_l", "foot_l", ground_point, knee_front, weight)
+    function reach(string upper, string lower, string last, Vec3 target, Vec3? pole = null,
+            double weight = 1) returns bool
+        if weight <= 0 do
+            return true
+        end
+        this.solve()
+        var ia = this.index(upper)
+        var ib = this.index(lower)
+        var ic = this.index(last)
+        var a = this.bones[ia].at
+        var b = this.bones[ib].at
+        var c = this.bones[ic].at
+        var keep_end = this.bones[ic].facing
+        var before_a = this.pose.turns[ia]
+        var before_b = this.pose.turns[ib]
+        var t = this.to_rig(target)
+        var lab = (b - a).length()
+        var lcb = (c - b).length()
+        var lat_full = (t - a).length()
+        var lat = math.clamp(lat_full, 0.0001, lab + lcb - 0.0001)
+        var bend = (c - a).cross(b - a)
+        if bend.length() < 1e-6 do
+            # A straight limb: bend toward the pole, or around the upper bone's own x.
+            if pole != null do
+                bend = (c - a).cross(this.to_rig(pole) - a)
+            end
+            if bend.length() < 1e-6 do
+                bend = this.bones[ia].facing.rotate(Vec3(-1, 0, 0))
+            end
+        end
+        var axis0 = bend.normalized()
+        var axis1 = (c - a).cross(t - a)
+        var ac_ab_0 = math.acos(math.clamp((c - a).normalized().dot((b - a).normalized()), -1.0, 1.0))
+        var ba_bc_0 = math.acos(math.clamp((a - b).normalized().dot((c - b).normalized()), -1.0, 1.0))
+        var ac_at_0 = math.acos(math.clamp((c - a).normalized().dot((t - a).normalized()), -1.0, 1.0))
+        var ac_ab_1 = math.acos(math.clamp((lcb * lcb - lab * lab - lat * lat) / (-2 * lab * lat), -1.0, 1.0))
+        var ba_bc_1 = math.acos(math.clamp((lat * lat - lab * lab - lcb * lcb) / (-2 * lab * lcb), -1.0, 1.0))
+        var k = 180 / math.PI
+        var ga = this.bones[ia].facing
+        var gb = this.bones[ib].facing
+        var r0 = Quat.from_axis_angle(ga.inverted().rotate(axis0), (ac_ab_1 - ac_ab_0) * k)
+        var r1 = Quat.from_axis_angle(gb.inverted().rotate(axis0), (ba_bc_1 - ba_bc_0) * k)
+        var r2 = Quat()
+        if axis1.length() > 1e-8 do
+            r2 = Quat.from_axis_angle(ga.inverted().rotate(axis1.normalized()), ac_at_0 * k)
+        end
+        # In the rig: bend first (which keeps the line from the root to the end), then swing
+        # that line onto the target.
+        this.pose.turns[ia] = (this.pose.turns[ia] * r2 * r0).normalized()
+        this.pose.turns[ib] = (this.pose.turns[ib] * r1).normalized()
+        if pole != null do
+            # Swing the whole limb around the line to the target until the joint faces the pole.
+            this.solve()
+            var line = (this.bones[ic].at - a).normalized()
+            var joint = this.bones[ib].at - a
+            var toward = this.to_rig(pole) - a
+            joint = joint - line * joint.dot(line)
+            toward = toward - line * toward.dot(line)
+            if joint.length() > 1e-6 and toward.length() > 1e-6 do
+                var swing = Quat.between(joint.normalized(), toward.normalized())
+                this.set_facing(ia, (swing * this.bones[ia].facing).normalized())
+            end
+        end
+        if weight < 1 do
+            this.pose.turns[ia] = before_a.slerp(this.pose.turns[ia], weight)
+            this.pose.turns[ib] = before_b.slerp(this.pose.turns[ib], weight)
+        end
+        this.pose.keyed[ia] = true
+        this.pose.keyed[ib] = true
+        this.solve()
+        this.set_facing(ic, keep_end)
+        this.solve()
+        return lat_full <= lab + lcb
+    end
+    # Bends a chain of any length (a tail, a tentacle, a crane's arm) so its last bone's tip
+    # reaches toward a point, a few passes over the chain from the end back.
+    function chain_reach(string[] chain, Vec3 target, int passes = 8, double weight = 1)
+        if chain.length == 0 or weight <= 0 do
+            return
+        end
+        var t = this.to_rig(target)
+        var last = this.index(chain[chain.length - 1])
+        for pass in 0..<passes do
+            var j = chain.length - 1
+            while j >= 0 do
+                this.solve()
+                var i = this.index(chain[j])
+                var tail = this.bones[last].global.transform_point(this.bones[last].tip)
+                var origin = this.bones[i].at
+                var turn = Quat.between((tail - origin).normalized(), (t - origin).normalized())
+                turn = Quat().slerp(turn, weight)
+                this.set_facing(i, (turn * this.bones[i].facing).normalized())
+                j -= 1
+            end
+        end
+        this.solve()
+    end
+
+    # Makes a chain of bones (each the child of the one before) hang loose: a spring of
+    # `stiffness` (0 limp, 0.1 hair, 0.5 springy, 1 or more stiff) pulls them toward their
+    # animated shape, `damping` (0 to 1) settles their swinging, and `gravity` pulls them down,
+    # so they lag behind, swing, and settle as the rig moves. Hair, tails, ears, antennae, a
+    # scarf's ends. Give the last bone a `tip` (Bone.tip) for its length.
+    function dangle(string[] chain, double stiffness = 0.15, double damping = 0.08,
+            double gravity = 9.8)
+        int[] bones = []
+        for name in chain do
+            bones.push(this.index(name))
+        end
+        this.dangles.push(Dangle(bones, stiffness, damping, gravity))
+    end
+    # Hangs a cloth from a bone like a cape: its top edge from `left` to `right` (in the
+    # bone's space) moves with the bone, and the rest falls, flows, and stays out of the
+    # rig's colliders. simulate() moves it and draw() draws it.
+    function cape(Cloth cloth, string bone, Vec3 left, Vec3 right)
+        this.capes.push(Cape(cloth, this.index(bone), left, right))
+    end
+    # Moves the dangling chains and capes on by `dt` seconds (delta() unless given). Call it
+    # after posing and placing the rig, every frame.
+    function simulate(double dt = -1)
+        var h = dt if dt >= 0 else delta()
+        this.solve()
+        for d in this.dangles do
+            this.swing(d, h)
+        end
+        for c in this.capes do
+            var m = this.placement * this.bones[c.bone].global
+            var cloth = c.cloth
+            if not c.placed do
+                # Laid flat from left to right, hanging straight down.
+                var middle = m.transform_point(c.left.lerp(c.right, 0.5))
+                var across = m.transform_direction(c.right - c.left)
+                var width = across.length()
+                var x = across.normalized()
+                var y = Vec3(0, 1, 0)
+                var z = x.cross(y).normalized()
+                y = z.cross(x)
+                var frame = Mat4(x.x * width / cloth.width, x.y * width / cloth.width,
+                    x.z * width / cloth.width, 0, y.x, y.y, y.z, 0, z.x, z.y, z.z, 0, middle.x,
+                    middle.y, middle.z, 1)
+                cloth.place(frame)
+                c.placed = true
+            end
+            for k in 0..<cloth.columns do
+                var t = double(k) / double(cloth.columns - 1)
+                cloth.pin(k, 0, m.transform_point(c.left.lerp(c.right, t)))
+            end
+            cloth.clear_colliders()
+            for col in this.colliders do
+                var cm = this.placement * this.bones[col.bone].global
+                var scale = this.placement.transform_direction(Vec3(1, 0, 0)).length()
+                if col.start == col.finish do
+                    cloth.sphere(cm.transform_point(col.start), col.radius * scale)
+                else do
+                    cloth.capsule(cm.transform_point(col.start), cm.transform_point(col.finish),
+                        col.radius * scale)
+                end
+            end
+            cloth.update(h)
+        end
+    end
+    private function swing(Dangle d, double h)
+        if h <= 0 do
+            return
+        end
+        var count = d.bones.length
+        for n, i in d.bones do
+            if d.written.length == count and this.pose.turns[i] == d.written[n] do
+                this.pose.turns[i] = d.animated[n]
+            end
+        end
+        d.animated = []
+        for i in d.bones do
+            d.animated.push(this.pose.turns[i])
+        end
+        this.solve()
+        if d.points.length != count do
+            d.points = []
+            d.previous = []
+            for i in d.bones do
+                var tip = (this.placement * this.bones[i].global).transform_point(this.bones[i].tip)
+                d.points.push(tip)
+                d.previous.push(tip)
+            end
+            d.last_dt = h
+        end
+        # Verlet with the step's length changing: motion carries over in proportion, and
+        # loses `damping` of itself each sixtieth of a second.
+        var carry = math.pow(1 - math.clamp(d.damping, 0.0, 0.99), h * 60) *
+            math.min(h / math.max(d.last_dt, 1e-5), 2.0)
+        d.last_dt = h
+        var spring = math.max(d.stiffness, 0.0) * 300
+        var fall = (Vec3(0, -d.gravity, 0) + this.wind) * (h * h)
+        var scale = this.placement.transform_direction(Vec3(1, 0, 0)).length()
+        for n, i in d.bones do
+            this.solve()
+            var b = this.bones[i]
+            var m = this.placement * b.global
+            var origin = m.transform_point(Vec3(0, 0, 0))
+            var target = m.transform_point(b.tip)
+            var length = (target - origin).length()
+            var p = d.points[n]
+            var moved = (p - d.previous[n]) * carry
+            d.previous[n] = p
+            # Pulled back toward its animated place by a spring, as well as falling.
+            var back = (target - p) * math.min(spring * h * h, 0.9)
+            p = p + moved + fall + back
+            for col in this.colliders do
+                var cm = this.placement * this.bones[col.bone].global
+                var a = cm.transform_point(col.start)
+                var e = cm.transform_point(col.finish)
+                var along = e - a
+                var t = 0.0
+                if along.length_squared() > 1e-9 do
+                    t = math.clamp((p - a).dot(along) / along.length_squared(), 0.0, 1.0)
+                end
+                var center = a + along * t
+                var gap = p - center
+                var r = col.radius * scale
+                if gap.length() < r and gap.length() > 1e-6 do
+                    p = center + gap.normalized() * r
+                end
+            end
+            var reach = p - origin
+            if reach.length() > 1e-6 do
+                p = origin + reach.normalized() * length
+            end
+            d.points[n] = p
+            var was = this.rig_direction(target - origin)
+            var now = this.rig_direction(p - origin)
+            if was.length() > 1e-6 and now.length() > 1e-6 do
+                var turn = Quat.between(was.normalized(), now.normalized())
+                this.set_facing(i, (turn * b.facing).normalized())
+            end
+        end
+        d.written = []
+        for i in d.bones do
+            d.written.push(this.pose.turns[i])
+        end
+        this.solve()
+    end
+
+    # Draws every part (and the capes) where the bones are.
+    function draw(Color tint = WHITE)
+        this.solve()
+        for p in this.parts do
+            var m = this.placement * this.bones[p.bone].global * p.offset
+            var c = Color(p.tint.r * tint.r // 255, p.tint.g * tint.g // 255, p.tint.b * tint.b // 255,
+                p.tint.a * tint.a // 255)
+            var mesh = p.mesh
+            var model = p.model
+            if mesh != null do
+                draw_at(mesh, m, p.material, c)
+            else if model != null do
+                draw_model_at(model, m, c)
+            end
+        end
+        for c in this.capes do
+            c.cloth.draw()
+        end
+    end
+    # The bones as lines (and their joints as small crosses), for seeing a skeleton.
+    function draw_bones(Color color = YELLOW, Color joints = WHITE)
+        this.solve()
+        for b in this.bones do
+            var m = this.placement * b.global
+            var at = m.transform_point(Vec3(0, 0, 0))
+            if b.parent >= 0 do
+                line_3d((this.placement * this.bones[b.parent].global).transform_point(Vec3(0, 0, 0)),
+                    at, color)
+            end
+            var tip = m.transform_point(b.tip)
+            if b.tip != Vec3(0, 0, 0) do
+                line_3d(at, tip, color.fade(0.5))
+            end
+            var r = 0.02
+            line_3d(at - Vec3(r, 0, 0), at + Vec3(r, 0, 0), joints)
+            line_3d(at - Vec3(0, r, 0), at + Vec3(0, r, 0), joints)
+            line_3d(at - Vec3(0, 0, r), at + Vec3(0, 0, r), joints)
+        end
+    end
+
+    # A rig with a model's nodes as its bones, at their loaded pose, so clips, animators,
+    # and the procedural tools work on it; drive() then poses the model.
+    static function from_model(Model model) returns Rig
+        var rig = Rig()
+        int[] place = []
+        var count = nat.ap_model_node_count(model.id)
+        for i in 0..<count do
+            place.push(-1)
+        end
+        for k in 0..<count do
+            var node = nat.ap_model_node_order(model.id, k)
+            var parent = nat.ap_model_node_parent(model.id, node)
+            nat.ap_model_node_rest(model.id, node)
+            var b = Bone(nat.ap_model_node_name(model.id, node), rig.bones.length,
+                place[parent] if parent >= 0 else -1,
+                Vec3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2)),
+                Quat(nat.ap_result(3), nat.ap_result(4), nat.ap_result(5), nat.ap_result(6)),
+                Vec3(nat.ap_result(7), nat.ap_result(8), nat.ap_result(9)))
+            place[node] = b.index
+            var name = b.name if b.name != "" else "node{node}"
+            if name in rig.names do
+                name = "{name}#{node}"
+            end
+            rig.names[name] = b.index
+            rig.bones.push(b)
+            if b.parent >= 0 and rig.bones[b.parent].tip == Vec3(0, 0, 0) do
+                rig.bones[b.parent].tip = b.rest_position
+            end
+        end
+        rig.pose.resize(rig.bones.length)
+        rig.model_nodes = place
+        return rig
+    end
+    # Poses a model (the one from_model was given) as this rig is posed: draw it with
+    # draw_model at the rig's place.
+    function drive(Model model)
+        for node, i in this.model_nodes do
+            if i < 0 do
+                continue
+            end
+            var b = this.bones[i]
+            var position = b.rest_position + this.pose.moves[i]
+            var turn = (b.rest_turn * this.pose.turns[i]).normalized()
+            var s = this.pose.scales[i]
+            nat.ap_model_node_set(model.id, node, position.x, position.y, position.z, turn.x,
+                turn.y, turn.z, turn.w, b.rest_scale.x * s.x, b.rest_scale.y * s.y,
+                b.rest_scale.z * s.z)
+        end
+    end
+end
+
+# --- Animation: cloth ------------------------------------------------------------------------
+
+# A sheet of cloth: a cape, a flag, a banner, a curtain, a skirt. `columns` by `rows` points
+# across `width` and down `height`, simulated in fixed steps so it falls, folds, flaps in the
+# wind, and slides over what it touches. Pin points to hold it up (pin_top, or a Rig's cape).
+#
+#     var flag = ap.Cloth(16, 10, 2, 1.2)
+#     flag.wind = ap.Vec3(6, 0, 1)
+#     flag.place(ap.transform(pole_top, ap.Vec3(0, 0, -90)))  # hangs sideways from the pole
+#     flag.pin_column(0)
+#     ...
+#     flag.update()
+#     flag.draw(red_cloth)
+class Cloth
+    readonly int id
+    readonly int columns
+    readonly int rows
+    readonly double width
+    readonly double height
+    Vec3 gravity = Vec3(0, -9.8, 0)
+    # Wind, in units a second, and how gusty it is (0 steady, 1 very).
+    Vec3 wind = Vec3(0, 0, 0)
+    double turbulence = 0.3
+    # How much of its motion it loses each step (0 to 1).
+    double damping = 0.01
+    # How firmly it keeps its size (1 does not stretch) and resists folding (0 to 1).
+    double stretch = 1
+    double bend = 0.4
+    # How strongly air (and wind) pushes on it.
+    double drag = 0.6
+    double thickness = 0.02
+    double friction = 0.5
+    int iterations = 8
+    Material? material = null
+    Texture? texture = null
+    Color tint = WHITE
+    private int session = 0
+
+    constructor(int columns = 12, int rows = 16, double width = 1, double height = 1.5)
+        this.id = nat.ap_cloth_new(columns, rows, width, height)
+        this.columns = columns
+        this.rows = rows
+        this.width = width
+        this.height = height
+        this.session = nat.ap_session()
+    end
+    destructor
+        this.free()
+    end
+    function free()
+        if this.session != 0 and this.session == nat.ap_session() do
+            nat.ap_cloth_free(this.id)
+        end
+        this.session = 0
+    end
+    # Lays it out flat and still: its top edge centered on the placement's origin along its
+    # x axis, hanging down its -y.
+    function place(Mat4 placement)
+        nat.ap_cloth_reset(this.id, placement, this.width, this.height)
+    end
+    # Holds a point (column, row) at a place in the world until unpinned; pinning again each
+    # frame moves it there smoothly.
+    function pin(int column, int row, Vec3 at)
+        nat.ap_cloth_pin(this.id, row * this.columns + column, at.x, at.y, at.z)
+    end
+    function unpin(int column, int row)
+        nat.ap_cloth_unpin(this.id, row * this.columns + column)
+    end
+    # Pins the whole top row where it is now (a banner, a curtain).
+    function pin_top()
+        for k in 0..<this.columns do
+            this.pin(k, 0, this.point(k, 0))
+        end
+    end
+    # Pins a whole column where it is now (a flag on its pole).
+    function pin_column(int column)
+        for r in 0..<this.rows do
+            this.pin(column, r, this.point(column, r))
+        end
+    end
+    function point(int column, int row) returns Vec3
+        nat.ap_cloth_point(this.id, row * this.columns + column)
+        return Vec3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
+    end
+    # Things it stays out of: set them each frame (they move), after clear_colliders().
+    function clear_colliders()
+        nat.ap_cloth_clear_colliders(this.id)
+    end
+    function sphere(Vec3 center, double radius)
+        nat.ap_cloth_sphere(this.id, center.x, center.y, center.z, radius)
+    end
+    function capsule(Vec3 from, Vec3 to, double radius)
+        nat.ap_cloth_capsule(this.id, from.x, from.y, from.z, to.x, to.y, to.z, radius)
+    end
+    # A floor it lies on (the ground's height).
+    function floor(double y)
+        nat.ap_cloth_floor(this.id, true, y)
+    end
+    function no_floor()
+        nat.ap_cloth_floor(this.id, false, 0)
+    end
+    # A collision world it drapes over (null for none).
+    function drape_over(World? world)
+        nat.ap_cloth_world(this.id, world.id if world != null else 0)
+    end
+    # Moves it on by `dt` seconds (delta() unless given).
+    function update(double dt = -1)
+        double[] v = [this.gravity.x, this.gravity.y, this.gravity.z, this.wind.x, this.wind.y,
+            this.wind.z, this.turbulence, this.damping, this.stretch, this.bend, this.drag,
+            this.thickness, double(this.iterations), this.friction]
+        nat.ap_cloth_settings(this.id, v, v.length)
+        nat.ap_cloth_update(this.id, dt if dt >= 0 else delta())
+    end
+    # Draws it, from both sides, with a material (its own `material` unless given).
+    function draw(Material? material = null, Color? tint = null, Texture? texture = null)
+        var m = material otherwise this.material
+        var t = texture otherwise this.texture
+        var c = tint otherwise this.tint
+        nat.ap_cloth_draw(this.id, texture_id(t), material_id(m), c.r, c.g, c.b, c.a)
+    end
+end
+
+# --- Animation: clips ------------------------------------------------------------------------
+
+const int TRACK_TURN = 0
+const int TRACK_MOVE = 1
+const int TRACK_SCALE = 2
+private string[] track_kinds = ["turn", "move", "scale"]
+
+# The keys of one bone's turn, move, or scale in a clip, in time order.
+class Track
+    string bone
+    int kind
+    double[] times = []
+    # Turns in degrees around x, y, z; moves in units from the rest position; scales as
+    # multiples.
+    Vec3[] values = []
+    Quat[] turns = []
+    int[] eases = []
+
+    # Sets the key at `time` (replacing one there).
+    function key(double time, Vec3 value, int ease = EASE_SMOOTH)
+        var turn = euler(value)
+        for i, t in this.times do
+            if math.abs(t - time) < 1e-6 do
+                this.values[i] = value
+                this.turns[i] = turn
+                this.eases[i] = ease
+                return
+            end
+            if t > time do
+                this.times.insert(i, time)
+                this.values.insert(i, value)
+                this.turns.insert(i, turn)
+                this.eases.insert(i, ease)
+                return
+            end
+        end
+        this.times.push(time)
+        this.values.push(value)
+        this.turns.push(turn)
+        this.eases.push(ease)
+    end
+    # Takes away the key at `time`, if there is one.
+    function remove(double time) returns bool
+        for i, t in this.times do
+            if math.abs(t - time) < 1e-6 do
+                this.times.remove_at(i)
+                this.values.remove_at(i)
+                this.turns.remove_at(i)
+                this.eases.remove_at(i)
+                return true
+            end
+        end
+        return false
+    end
+    # The index of the key at or before `time` and the next one, and how far between (0 to
+    # 1), for a clip `length` long that loops or not.
+    private function span(double time, double length, bool loop) returns [int, int, double, double]
+        var n = this.times.length
+        if n == 1 do
+            return [0, 0, 0.0, 0.0]
+        end
+        var first = this.times[0]
+        var last = this.times[n - 1]
+        if time <= first or time >= last do
+            if not loop or length <= 0 do
+                return [0, 0, 0.0, 0.0] if time <= first else [n - 1, n - 1, 0.0, 0.0]
+            end
+            # Between the last key and the first, around the loop (a key at the very end is
+            # the same moment as one at the start).
+            var gap = length - last + first
+            if gap <= 1e-9 do
+                return [0, 0, 0.0, 0.0] if time <= first else [n - 1, n - 1, 0.0, 0.0]
+            end
+            var into = time - last if time >= last else time + length - last
+            return [n - 1, 0, into / gap, gap]
+        end
+        var i = 0
+        while i + 1 < n and this.times[i + 1] <= time do
+            i += 1
+        end
+        var gap = this.times[i + 1] - this.times[i]
+        return [i, i + 1, (time - this.times[i]) / gap if gap > 1e-9 else 0.0, gap]
+    end
+    # The neighbor of key `i` before (`step` -1) or after (+1), with the time between them,
+    # or -1 at the open end of a clip that does not loop.
+    private function beside(int i, int step, double length, bool loop) returns [int, double]
+        var n = this.times.length
+        var j = i + step
+        if j >= 0 and j < n do
+            return [j, math.abs(this.times[j] - this.times[i])]
+        end
+        if not loop or n < 2 do
+            return [-1, 0.0]
+        end
+        j = (j + n) % n
+        var gap = length - this.times[n - 1] + this.times[0]
+        return [j, gap]
+    end
+    # Vec3 value at `time`: through the keys on a Hermite spline (EASE_SMOOTH) or eased
+    # between them.
+    function value_at(double time, double length, bool loop) returns Vec3
+        var (i, j, s, gap) = this.span(time, length, loop)
+        if i == j do
+            return this.values[i]
+        end
+        var ease = this.eases[i]
+        if ease != EASE_SMOOTH do
+            return this.values[i].lerp(this.values[j], ease_kind(ease, s))
+        end
+        var p1 = this.values[i]
+        var p2 = this.values[j]
+        var (h, gh) = this.beside(i, -1, length, loop)
+        var (k, gk) = this.beside(j, 1, length, loop)
+        var m1 = Vec3(0, 0, 0)
+        var m2 = Vec3(0, 0, 0)
+        if h >= 0 and gh > 1e-9 do
+            m1 = ((p1 - this.values[h]) / gh + (p2 - p1) / gap) * (0.5 * gap)
+        end
+        if k >= 0 and gk > 1e-9 do
+            m2 = ((p2 - p1) / gap + (this.values[k] - p2) / gk) * (0.5 * gap)
+        end
+        return hermite(p1, m1, p2, m2, s)
+    end
+    # Turn at `time`, like value_at but with rotations (so turns never flip the long way).
+    function turn_at(double time, double length, bool loop) returns Quat
+        var (i, j, s, gap) = this.span(time, length, loop)
+        if i == j do
+            return this.turns[i]
+        end
+        var ease = this.eases[i]
+        var q1 = this.turns[i]
+        var q2 = this.turns[j]
+        if q1.dot(q2) < 0 do
+            q2 = -q2
+        end
+        if ease != EASE_SMOOTH do
+            return q1.slerp(q2, ease_kind(ease, s))
+        end
+        var (h, gh) = this.beside(i, -1, length, loop)
+        var (k, gk) = this.beside(j, 1, length, loop)
+        var a = Vec4(q1.x, q1.y, q1.z, q1.w)
+        var b = Vec4(q2.x, q2.y, q2.z, q2.w)
+        var m1 = Vec4(0, 0, 0, 0)
+        var m2 = Vec4(0, 0, 0, 0)
+        if h >= 0 and gh > 1e-9 do
+            var q0 = this.turns[h]
+            if q0.dot(q1) < 0 do
+                q0 = -q0
+            end
+            m1 = ((a - Vec4(q0.x, q0.y, q0.z, q0.w)) / gh + (b - a) / gap) * (0.5 * gap)
+        end
+        if k >= 0 and gk > 1e-9 do
+            var q3 = this.turns[k]
+            if q3.dot(q2) < 0 do
+                q3 = -q3
+            end
+            m2 = ((b - a) / gap + (Vec4(q3.x, q3.y, q3.z, q3.w) - b) / gk) * (0.5 * gap)
+        end
+        var s2 = s * s
+        var s3 = s2 * s
+        var v = a * (2 * s3 - 3 * s2 + 1) + m1 * (s3 - 2 * s2 + s) + b * (-2 * s3 + 3 * s2) +
+            m2 * (s3 - s2)
+        return Quat(v.x, v.y, v.z, v.w).normalized()
+    end
+end
+private function ease_kind(int kind, double s) returns double
+    return ease(kind, s)
+end
+private function hermite(Vec3 p1, Vec3 m1, Vec3 p2, Vec3 m2, double s) returns Vec3
+    var s2 = s * s
+    var s3 = s2 * s
+    return p1 * (2 * s3 - 3 * s2 + 1) + m1 * (s3 - 2 * s2 + s) + p2 * (-2 * s3 + 3 * s2) +
+        m2 * (s3 - s2)
+end
+
+# An animation made of keys: for each bone, turns (degrees around x, y, z from its rest
+# pose), moves (units from its rest position), and scales at moments in time, joined by
+# smooth curves (or EASE_ curves per key), plus named events (footsteps, the frame a hit
+# lands). Made in code, saved to and loaded from TOML files (save_clips, load_clips), made by
+# the animator example, baked from a model's animation (Clip.from_model), or mirrored.
+#
+#     var wave = ap.Clip("wave", 1.2)
+#     wave.pose(0.0, {"upper_arm_r": ap.Vec3(-10, 0, -150), "lower_arm_r": ap.Vec3(0, 0, -20)})
+#     wave.pose(0.6, {"upper_arm_r": ap.Vec3(-10, 0, -150), "lower_arm_r": ap.Vec3(0, 0, 25)})
+#     wave.event(0.3, "whoosh")
+class Clip
+    string name
+    double length = 1
+    bool loop = true
+    Track[] tracks = []
+    # Event names and the times they happen.
+    string[] event_names = []
+    double[] event_times = []
+    private Rig? bound_rig = null
+    private int[] bound = []
+    private int bound_tracks = -1
+
+    private function track(string bone, int kind) returns Track
+        for t in this.tracks do
+            if t.bone == bone and t.kind == kind do
+                return t
+            end
+        end
+        var t = Track(bone, kind)
+        this.tracks.push(t)
+        this.bound_tracks = -1
+        return t
+    end
+    # A turn key: `degrees` around x, y, z from the bone's rest pose, at `time` seconds.
+    function key(string bone, double time, Vec3 degrees, int ease = EASE_SMOOTH)
+        this.track(bone, TRACK_TURN).key(time, degrees, ease)
+    end
+    # A move key: the bone `offset` from its rest position.
+    function move(string bone, double time, Vec3 offset, int ease = EASE_SMOOTH)
+        this.track(bone, TRACK_MOVE).key(time, offset, ease)
+    end
+    # A scale key: the bone (and what hangs from it) `size` times as large: squash and stretch.
+    function grow(string bone, double time, Vec3 size, int ease = EASE_SMOOTH)
+        this.track(bone, TRACK_SCALE).key(time, size, ease)
+    end
+    # Many keys at once: a whole pose at a moment.
+    function pose(double time, map<string, Vec3> turns, map<string, Vec3> moves = {},
+            int ease = EASE_SMOOTH)
+        for bone, degrees in turns do
+            this.key(bone, time, degrees, ease)
+        end
+        for bone, offset in moves do
+            this.move(bone, time, offset, ease)
+        end
+    end
+    # Takes away a bone's keys at a time (of every kind unless `kind` is given).
+    function remove_key(string bone, double time, int kind = -1)
+        for t in this.tracks do
+            if t.bone == bone and (kind < 0 or t.kind == kind) do
+                t.remove(time)
+            end
+        end
+        this.tracks = this.tracks which .times.length > 0
+        this.bound_tracks = -1
+    end
+    # The times of every key (of one bone, if named), each once, in order.
+    function key_times(string bone = "") returns double[]
+        double[] found = []
+        for t in this.tracks do
+            if bone != "" and t.bone != bone do
+                continue
+            end
+            for time in t.times do
+                var seen = false
+                for f in found do
+                    if math.abs(f - time) < 1e-6 do
+                        seen = true
+                    end
+                end
+                if not seen do
+                    found.push(time)
+                end
+            end
+        end
+        found.sort()
+        return found
+    end
+    # A named moment: Animator.events() reports it on the update that passes it.
+    function event(double time, string name)
+        this.event_names.push(name)
+        this.event_times.push(time)
+    end
+    # The bones it keys.
+    function bones() returns string[]
+        string[] found = []
+        for t in this.tracks do
+            if not found.contains(t.bone) do
+                found.push(t.bone)
+            end
+        end
+        return found
+    end
+    # The turn (degrees) or move a bone has at a time, as the clip plays it.
+    function turn_of(string bone, double time) returns Vec3
+        for t in this.tracks do
+            if t.bone == bone and t.kind == TRACK_TURN do
+                return euler_of(t.turn_at(this.wrap(time), this.length, this.loop))
+            end
+        end
+        return Vec3(0, 0, 0)
+    end
+    function move_of(string bone, double time) returns Vec3
+        for t in this.tracks do
+            if t.bone == bone and t.kind == TRACK_MOVE do
+                return t.value_at(this.wrap(time), this.length, this.loop)
+            end
+        end
+        return Vec3(0, 0, 0)
+    end
+    # A time inside the clip: wrapped when it loops, held at the end when not.
+    function wrap(double time) returns double
+        if this.length <= 0 do
+            return 0
+        end
+        if this.loop do
+            var t = time % this.length
+            return t + this.length if t < 0 else t
+        end
+        return math.clamp(time, 0.0, this.length)
+    end
+    # Poses a rig (into its own pose, or into `into`) as the clip is at `time`. Bones the clip
+    # does not key are left at rest.
+    function sample(Rig rig, double time, Pose? into = null)
+        var pose = into otherwise rig.pose
+        pose.resize(rig.bones.length)
+        pose.reset()
+        this.sample_keys(rig, time, pose)
+    end
+    # Like sample, but leaves bones the clip does not key as they are.
+    function sample_keys(Rig rig, double time, Pose pose)
+        this.bind(rig)
+        var t = this.wrap(time)
+        for i, track in this.tracks do
+            var b = this.bound[i]
+            if b < 0 or track.times.length == 0 do
+                continue
+            end
+            if track.kind == TRACK_TURN do
+                pose.turns[b] = track.turn_at(t, this.length, this.loop)
+            else if track.kind == TRACK_MOVE do
+                pose.moves[b] = track.value_at(t, this.length, this.loop)
+            else do
+                pose.scales[b] = track.value_at(t, this.length, this.loop)
+            end
+            pose.keyed[b] = true
+        end
+    end
+    private function bind(Rig rig)
+        if this.bound_rig == rig and this.bound_tracks == this.tracks.length do
+            return
+        end
+        this.bound = []
+        for track in this.tracks do
+            this.bound.push(rig.index(track.bone) if rig.has(track.bone) else -1)
+        end
+        this.bound_rig = rig
+        this.bound_tracks = this.tracks.length
+    end
+    # The events passed going from time `from` to `to` (not including `from`), across the
+    # loop's end when it loops.
+    function events_between(double from, double to) returns string[]
+        string[] found = []
+        if to <= from do
+            return found
+        end
+        for i, at in this.event_times do
+            if this.loop and this.length > 0 do
+                # Every time it comes around between the two (several, for a long step).
+                var k = math.floor((from - at) / this.length) + 1
+                var next = at + k * this.length
+                var count = 0
+                while next <= to and count < 64 do
+                    if next > from do
+                        found.push(this.event_names[i])
+                    end
+                    next += this.length
+                    count += 1
+                end
+            else if at > from and at <= to do
+                found.push(this.event_names[i])
+            end
+        end
+        return found
+    end
+    # A copy with its left and right swapped: bones named with `left` and `right` (by
+    # default "_l" and "_r") trade keys, and every turn and move is reflected across the
+    # rig's middle (for rigs that face +z with x to the side). Shifted by `shift` seconds, the
+    # other half of a walk comes from the first.
+    function mirrored(string left = "_l", string right = "_r", double shift = 0) returns Clip
+        var copy = Clip(this.name + "_mirrored", this.length, this.loop)
+        for track in this.tracks do
+            var bone = track.bone
+            if bone.ends_with(left) do
+                bone = bone.slice(0, bone.length - left.length) + right
+            else if bone.ends_with(right) do
+                bone = bone.slice(0, bone.length - right.length) + left
+            end
+            var t = Track(bone, track.kind)
+            for i, time in track.times do
+                var v = track.values[i]
+                if track.kind == TRACK_TURN do
+                    v = Vec3(v.x, -v.y, -v.z)
+                else if track.kind == TRACK_MOVE do
+                    v = Vec3(-v.x, v.y, v.z)
+                end
+                t.key(copy.wrap(time + shift), v, track.eases[i])
+            end
+            copy.tracks.push(t)
+        end
+        for i, at in this.event_times do
+            copy.event(copy.wrap(at + shift), this.event_names[i])
+        end
+        return copy
+    end
+    # A copy of the whole clip (to change without changing this one).
+    function copy(string name = "") returns Clip
+        var c = Clip(name if name != "" else this.name, this.length, this.loop)
+        c.replace(this)
+        return c
+    end
+    # Takes the keys, events, length, and looping of another clip (a reload).
+    function replace(Clip other)
+        this.length = other.length
+        this.loop = other.loop
+        this.tracks = []
+        for track in other.tracks do
+            var t = Track(track.bone, track.kind)
+            for i, time in track.times do
+                t.key(time, track.values[i], track.eases[i])
+            end
+            this.tracks.push(t)
+        end
+        this.event_names = other.event_names.copy()
+        this.event_times = other.event_times.copy()
+        this.bound_tracks = -1
+    end
+    # Bakes a model's animation into a clip for a rig made by Rig.from_model: `rate` keys a
+    # second of every node it moves, so it can be blended, layered, mirrored, edited, and
+    # saved like any clip.
+    static function from_model(Model model, string animation, Rig rig, double rate = 30) returns Clip
+        var length = model.length(animation)
+        var clip = Clip(animation, length, true)
+        var steps = math.max(1, int(math.ceil(length * rate)))
+        var count = nat.ap_model_node_count(model.id)
+        for s in 0..steps do
+            var time = length * double(s) / double(steps)
+            if s == steps and clip.loop do
+                break
+            end
+            model.play(animation, time, false)
+            for node in 0..<count do
+                var i = rig.model_nodes[node]
+                if i < 0 do
+                    continue
+                end
+                var b = rig.bones[i]
+                nat.ap_model_node_local(model.id, node)
+                var position = Vec3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
+                var turn = Quat(nat.ap_result(3), nat.ap_result(4), nat.ap_result(5), nat.ap_result(6))
+                var relative = (b.rest_turn.inverted() * turn).normalized()
+                var degrees = euler_of(relative)
+                if degrees.length() > 0.01 or s == 0 do
+                    clip.key(b.name, time, degrees, EASE_LINEAR)
+                end
+                var moved = position - b.rest_position
+                if moved.length() > 1e-5 do
+                    clip.move(b.name, time, moved, EASE_LINEAR)
+                end
+            end
+        end
+        model.rest()
+        # Bones keyed only by their first, unmoved key are not animated.
+        clip.tracks = clip.tracks which .times.length > 1 or .values[0].length() > 0.01
+        return clip
+    end
+end
+
+private function number_text(double x) returns string
+    var r = math.round(x * 10000) / 10000
+    if r == math.floor(r) and math.abs(r) < 1e15 do
+        return "{int(r)}"
+    end
+    return "{r}"
+end
+private function quoted_key(string name) returns string
+    for c in name do
+        if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
+                c == '_' or c == '-') do
+            return "\"" + name.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        end
+    end
+    return name if name != "" else "\"\""
+end
+# Writes clips to a TOML file that load_clips reads (and people can edit by hand):
+#
+#     [wave]
+#     length = 1.2
+#     loop = true
+#     events = { whoosh = 0.3 }
+#     [wave.turn]
+#     upper_arm_r = [[0, -10, 0, -150], [0.6, -10, 0, -150, "in_out"]]
+#
+# Each key is its time and x, y, z, then optionally its easing (smooth unless given).
+function save_clips(string path, Clip[] clips)
+    string[] lines = ["# Animation clips for Aperture: each table is a clip; each bone's keys are",
+        "# [time, x, y, z] (turns in degrees, moves in units, scales as multiples), with an",
+        "# easing name after them when not \"smooth\"."]
+    for clip in clips do
+        var name = quoted_key(clip.name)
+        lines.push("")
+        lines.push("[{name}]")
+        lines.push("length = {number_text(clip.length)}")
+        lines.push("loop = {"true" if clip.loop else "false"}")
+        if clip.event_names.length > 0 do
+            string[] parts = []
+            for i, e in clip.event_names do
+                parts.push("{quoted_key(e)} = {number_text(clip.event_times[i])}")
+            end
+            lines.push("events = { " + ", ".join(parts) + " }")
+        end
+        for kind in 0..<3 do
+            var any = false
+            for track in clip.tracks do
+                if track.kind != kind or track.times.length == 0 do
+                    continue
+                end
+                if not any do
+                    lines.push("[{name}.{track_kinds[kind]}]")
+                    any = true
+                end
+                string[] keys = []
+                for i, time in track.times do
+                    var v = track.values[i]
+                    var text = "[{number_text(time)}, {number_text(v.x)}, {number_text(v.y)}, " +
+                        "{number_text(v.z)}"
+                    if track.eases[i] != EASE_SMOOTH do
+                        text += ", \"{ease_names[track.eases[i]]}\""
+                    end
+                    keys.push(text + "]")
+                end
+                lines.push("{quoted_key(track.bone)} = [" + ", ".join(keys) + "]")
+            end
+        end
+    end
+    fs.write(path, "\n".join(lines) + "\n")
+end
+private function parse_clips(string text, string path) returns Clip[]
+    var document = toml.parse(text)
+    Clip[] clips = []
+    for name in json.keys(document) do
+        var table = document[name]
+        if json.kind(table) != "object" do
+            throw ValueError("{path}: '{name}' should be a table (a clip)")
+        end
+        var clip = Clip(name, 1, true)
+        if json.has(table, "length") do
+            clip.length = json.as_double(table["length"])
+        end
+        if json.has(table, "loop") do
+            clip.loop = json.as_bool(table["loop"])
+        end
+        if json.has(table, "events") do
+            var events = table["events"]
+            for e in json.keys(events) do
+                clip.event(json.as_double(events[e]), e)
+            end
+        end
+        for kind in 0..<3 do
+            var label = track_kinds[kind]
+            if not json.has(table, label) do
+                continue
+            end
+            var bones = table[label]
+            for bone in json.keys(bones) do
+                var keys = bones[bone]
+                for k in 0..<json.length(keys) do
+                    var key = keys[k]
+                    if json.length(key) < 4 do
+                        throw ValueError("{path}: {name}.{label}.{bone}: a key is [time, x, y, z]")
+                    end
+                    var ease = EASE_SMOOTH
+                    if json.length(key) > 4 do
+                        ease = ease_named(json.as_string(key[4]))
+                    end
+                    var v = Vec3(json.as_double(key[1]), json.as_double(key[2]), json.as_double(key[3]))
+                    var time = json.as_double(key[0])
+                    if kind == TRACK_TURN do
+                        clip.key(bone, time, v, ease)
+                    else if kind == TRACK_MOVE do
+                        clip.move(bone, time, v, ease)
+                    else do
+                        clip.grow(bone, time, v, ease)
+                    end
+                end
+            end
+        end
+        clips.push(clip)
+    end
+    return clips
+end
+# Clips from a TOML file written by save_clips (or by hand), by name. The file is watched
+# while the game runs: save it and the clips change in place on the next frame (a file with a
+# mistake prints it and keeps the last good clips).
+function load_clips(string path) returns map<string, Clip>
+    map<string, Clip> found = {}
+    for clip in parse_clips(fs.read(path), path) do
+        found[clip.name] = clip
+    end
+    watched_clips.push(found)
+    watched_clip_paths.push(path)
+    watched_clip_times.push(nat.ap_file_time(path))
+    return found
+end
+private map<string, Clip>[] watched_clips = []
+private string[] watched_clip_paths = []
+private double[] watched_clip_times = []
+private double clips_checked = 0
+private function check_clips()
+    if watched_clips.length == 0 or nat.ap_time() - clips_checked < 0.5 do
+        return
+    end
+    clips_checked = nat.ap_time()
+    for i, path in watched_clip_paths do
+        var stamp = nat.ap_file_time(path)
+        if stamp < 0 or stamp == watched_clip_times[i] do
+            continue
+        end
+        watched_clip_times[i] = stamp
+        try
+            var found = watched_clips[i]
+            for clip in parse_clips(fs.read(path), path) do
+                if clip.name in found do
+                    found[clip.name].replace(clip)
+                else do
+                    found[clip.name] = clip
+                end
+            end
+            print("aperture: reloaded {path}")
+        catch Error e
+            print("aperture: clips not reloaded: {e.message}")
+        end
+    end
+end
+
+# --- Animation: a ready-made character -------------------------------------------------------
+
+# A person built from parts, ready to animate: `height` units tall, standing on the origin and
+# facing +z, with the bones hips, spine, chest, neck, head, and for each side (_l and _r)
+# shoulder, upper_arm, lower_arm, hand, thigh, shin, and foot. Colliders keep capes and hair
+# off the body. Change any part (remove_parts, part, attach), or animate it with
+# humanoid_moves().
+function humanoid(double height = 1.8, Color skin = Color(232, 182, 148),
+        Color shirt = Color(60, 96, 170), Color pants = Color(58, 54, 66),
+        Color shoes = Color(84, 56, 40), Color hair = Color(70, 44, 30)) returns Rig
+    var k = height / 1.8
+    var rig = Rig()
+    rig.bone("hips", "", Vec3(0, 0.98, 0) * k)
+    rig.bone("spine", "hips", Vec3(0, 0.1, 0) * k)
+    rig.bone("chest", "spine", Vec3(0, 0.18, 0) * k)
+    rig.bone("neck", "chest", Vec3(0, 0.25, 0) * k)
+    rig.bone("head", "neck", Vec3(0, 0.08, 0) * k)
+    rig.find("head").tip = Vec3(0, 0.26, 0) * k
+    for side in ["_l", "_r"] do
+        var x = 1.0 if side == "_l" else -1.0
+        rig.bone("shoulder" + side, "chest", Vec3(0.07 * x, 0.2, 0) * k)
+        rig.bone("upper_arm" + side, "shoulder" + side, Vec3(0.12 * x, 0, 0) * k)
+        rig.bone("lower_arm" + side, "upper_arm" + side, Vec3(0, -0.29, 0) * k)
+        rig.bone("hand" + side, "lower_arm" + side, Vec3(0, -0.26, 0) * k)
+        rig.find("hand" + side).tip = Vec3(0, -0.14, 0) * k
+        rig.bone("thigh" + side, "hips", Vec3(0.1 * x, -0.06, 0) * k)
+        rig.bone("shin" + side, "thigh" + side, Vec3(0, -0.42, 0) * k)
+        rig.bone("foot" + side, "shin" + side, Vec3(0, -0.42, 0) * k)
+        rig.find("foot" + side).tip = Vec3(0, -0.06, 0.16) * k
+    end
+    var skin_m = Material(skin, 0, 0.6)
+    var shirt_m = Material(shirt, 0, 0.75)
+    var pants_m = Material(pants, 0, 0.85)
+    var shoes_m = Material(shoes, 0, 0.5)
+    var hair_m = Material(hair, 0, 0.7)
+    var eye_m = Material(Color(30, 26, 30), 0, 0.15)
+    var ball = sphere(0.5, 16, 24)
+    var size = function(double x, double y, double z) => Vec3(x, y, z) * k
+    rig.part("hips", ball, pants_m, size(0, 0.0, 0), Vec3(0, 0, 0), size(0.34, 0.24, 0.22))
+    rig.part("spine", ball, shirt_m, size(0, 0.1, 0), Vec3(0, 0, 0), size(0.3, 0.28, 0.2))
+    rig.part("chest", ball, shirt_m, size(0, 0.11, 0), Vec3(0, 0, 0), size(0.4, 0.36, 0.24))
+    rig.part("neck", limb(0.12 * k, 0.05 * k, 0.05 * k), skin_m, Vec3(0, 0, 0), Vec3(180, 0, 0))
+    rig.part("head", ball, skin_m, size(0, 0.12, 0.01), Vec3(0, 0, 0), size(0.21, 0.25, 0.23))
+    rig.part("head", ball, hair_m, size(0, 0.16, -0.015), Vec3(-12, 0, 0), size(0.225, 0.22, 0.235),
+        WHITE, "hair")
+    for side in ["_l", "_r"] do
+        var x = 1.0 if side == "_l" else -1.0
+        rig.part("head", ball, eye_m, size(0.045 * x, 0.12, 0.11), Vec3(0, 0, 0), size(0.03, 0.04, 0.02))
+        rig.part("upper_arm" + side, ball, shirt_m, Vec3(0, 0, 0), Vec3(0, 0, 0), size(0.12, 0.12, 0.12))
+        rig.part("upper_arm" + side, limb(0.29 * k, 0.055 * k, 0.045 * k), shirt_m)
+        rig.part("lower_arm" + side, limb(0.26 * k, 0.045 * k, 0.034 * k), skin_m)
+        rig.part("hand" + side, ball, skin_m, size(0, -0.05, 0.005), Vec3(0, 0, 0), size(0.06, 0.11, 0.08))
+        rig.part("thigh" + side, limb(0.42 * k, 0.085 * k, 0.062 * k), pants_m)
+        rig.part("shin" + side, limb(0.42 * k, 0.062 * k, 0.046 * k), pants_m)
+        rig.part("foot" + side, ball, shoes_m, size(0, -0.04, 0.045), Vec3(0, 0, 0), size(0.11, 0.09, 0.26))
+        rig.collider("thigh" + side, 0.085 * k, Vec3(0, 0, 0), size(0, -0.42, 0))
+        rig.collider("shin" + side, 0.065 * k, Vec3(0, 0, 0), size(0, -0.42, 0))
+        rig.collider("upper_arm" + side, 0.06 * k, Vec3(0, 0, 0), size(0, -0.29, 0))
+    end
+    rig.collider("hips", 0.17 * k, size(0, -0.02, 0), size(0, 0.2, 0))
+    rig.collider("chest", 0.19 * k, size(0, -0.05, -0.01), size(0, 0.16, -0.01))
+    rig.collider("head", 0.14 * k, size(0, 0.13, 0))
+    return rig
+end
+
+private function key_rows(Clip clip, string bone, double[][] rows, int kind = TRACK_TURN,
+        int ease = EASE_SMOOTH)
+    for r in rows do
+        var t = clip.wrap(r[0] * clip.length) if r[0] < 1 or not clip.loop else r[0] * clip.length
+        var v = Vec3(r[1], r[2], r[3])
+        if kind == TRACK_TURN do
+            clip.key(bone, t, v, ease)
+        else if kind == TRACK_MOVE do
+            clip.move(bone, t, v, ease)
+        else do
+            clip.grow(bone, t, v, ease)
+        end
+    end
+end
+# Keys the left bone and the mirror of it on the right, `shift` of the clip later.
+private function both(Clip clip, string bone, double[][] rows, double shift = 0)
+    key_rows(clip, bone + "_l", rows)
+    double[][] mirrored = []
+    for r in rows do
+        var t = r[0] + shift
+        if clip.loop do
+            t = t - math.floor(t)
+        end
+        mirrored.push([t, r[1], -r[2], -r[3]])
+    end
+    key_rows(clip, bone + "_r", mirrored)
+end
+# A leg through a cycle: at each phase (0 to 1) the thigh's and shin's swing and the foot's
+# pitch to the ground (degrees; positive is back for the leg, toes down for the foot). The
+# right leg follows half a cycle later.
+private function stride(Clip clip, double[][] rows)
+    double[][] thighs = []
+    double[][] shins = []
+    double[][] feet = []
+    for r in rows do
+        thighs.push([r[0], r[1], 0.0, 0.0])
+        shins.push([r[0], r[2], 0.0, 0.0])
+        feet.push([r[0], r[3] - r[1] - r[2], 0.0, 0.0])
+    end
+    both(clip, "thigh", thighs, 0.5)
+    both(clip, "shin", shins, 0.5)
+    both(clip, "foot", feet, 0.5)
+end
+
+# Animations for humanoid() rigs, made with keys: "idle", "walk" (1.4 units a second),
+# "run" (4 units a second), "jump" (taking off), "fall", "land", "wave" (for an upper-body
+# layer), "attack" (a punch, with a "hit" event), and "dance". Walks and runs have "step_l"
+# and "step_r" events as each foot lands. They are ordinary clips: change them, save them,
+# or start from them in the animator example.
+function humanoid_moves() returns map<string, Clip>
+    map<string, Clip> moves = {}
+
+    var idle = Clip("idle", 4.0, true)
+    key_rows(idle, "hips", [[0, 0, -0.012, 0], [0.5, -0.008, -0.018, 0], [1, 0, -0.012, 0]], TRACK_MOVE)
+    key_rows(idle, "hips", [[0, 0, 0, 1.5], [0.5, 0, 2, -1.5]])
+    key_rows(idle, "spine", [[0, 2, 0, -1], [0.5, 3, -2, 1]])
+    key_rows(idle, "chest", [[0, -1.5, 0, 0], [0.25, 1.5, 1, 0], [0.5, -1.5, 0, 0], [0.75, 1.5, -1, 0]])
+    key_rows(idle, "neck", [[0, -1, 0, 0], [0.5, 1, 0, 0]])
+    key_rows(idle, "head", [[0, -2, 0, 0], [0.3, 0, 7, 2], [0.62, 1, -6, -1], [0.85, -1, -2, 0]])
+    both(idle, "upper_arm", [[0, 2, 0, 6], [0.5, -1, 3, 8]], 0.15)
+    both(idle, "lower_arm", [[0, -10, 0, 0], [0.5, -14, 0, 0]], 0.15)
+    both(idle, "hand", [[0, 0, 0, -4], [0.5, -4, 0, -2]], 0.15)
+    both(idle, "thigh", [[0, -4, 0, -1.5], [0.5, -3, 0, 1.5]])
+    both(idle, "shin", [[0, 7, 0, 0], [0.5, 5, 0, 0]])
+    both(idle, "foot", [[0, -3, 0, 0], [0.5, -2, 0, 0]])
+    moves["idle"] = idle
+
+    var walk = Clip("walk", 1.0, true)
+    stride(walk, [[0, -24, 4, -18], [0.12, -18, 16, 0], [0.25, -5, 6, 0], [0.37, 10, 4, 0],
+        [0.5, 22, 14, 30], [0.62, 12, 46, 32], [0.75, -12, 52, 12], [0.87, -27, 22, -8]])
+    key_rows(walk, "hips", [[0, 0, -0.06, 0], [0.12, 0, -0.035, 0], [0.25, 0, -0.002, 0],
+        [0.37, 0, -0.012, 0], [0.5, 0, -0.06, 0], [0.62, 0, -0.035, 0], [0.75, 0, -0.002, 0],
+        [0.87, 0, -0.012, 0]], TRACK_MOVE)
+    key_rows(walk, "hips", [[0, 2, -6, 0], [0.12, 2, -4, 3], [0.37, 2, 2, 0], [0.5, 2, 6, 0],
+        [0.62, 2, 4, -3], [0.87, 2, -2, 0]])
+    key_rows(walk, "spine", [[0, 3, 4, 0], [0.12, 3, 3, -2], [0.5, 3, -4, 0], [0.62, 3, -3, 2]])
+    key_rows(walk, "chest", [[0, 1, 5, 0], [0.5, 1, -5, 0]])
+    key_rows(walk, "head", [[0, -3, -3, 0], [0.25, -1, 0, 0], [0.5, -3, 3, 0], [0.75, -1, 0, 0]])
+    both(walk, "upper_arm", [[0, 16, 0, 5], [0.25, 4, 0, 6], [0.5, -18, 0, 5], [0.75, 0, 0, 6]])
+    both(walk, "lower_arm", [[0, -12, 0, 0], [0.25, -14, 0, 0], [0.5, -26, 0, 0], [0.75, -18, 0, 0]])
+    both(walk, "hand", [[0, 4, 0, -4], [0.5, -6, 0, -4]])
+    walk.event(0, "step_l")
+    walk.event(0.5, "step_r")
+    moves["walk"] = walk
+
+    var run = Clip("run", 0.7, true)
+    stride(run, [[0, -40, 20, -8], [0.1, -28, 40, 0], [0.22, -4, 28, 0], [0.35, 28, 14, 30],
+        [0.47, 36, 50, 55], [0.62, 6, 108, 45], [0.78, -48, 90, 5], [0.9, -56, 40, -12]])
+    key_rows(run, "hips", [[0, 0, -0.085, 0], [0.1, 0, -0.1, 0], [0.22, 0, -0.06, 0],
+        [0.35, 0, -0.01, 0], [0.42, 0, 0.015, 0], [0.5, 0, -0.085, 0], [0.6, 0, -0.1, 0],
+        [0.72, 0, -0.06, 0], [0.85, 0, -0.01, 0], [0.92, 0, 0.015, 0]], TRACK_MOVE)
+    key_rows(run, "hips", [[0, 8, -10, 0], [0.12, 8, -6, 4], [0.5, 8, 10, 0], [0.62, 8, 6, -4]])
+    key_rows(run, "spine", [[0, 8, 7, 0], [0.12, 9, 5, -3], [0.5, 8, -7, 0], [0.62, 9, -5, 3]])
+    key_rows(run, "chest", [[0, 3, 8, 0], [0.5, 3, -8, 0]])
+    key_rows(run, "head", [[0, -12, -4, 0], [0.25, -10, 0, 0], [0.5, -12, 4, 0], [0.75, -10, 0, 0]])
+    both(run, "upper_arm", [[0, 38, 0, 8], [0.25, 10, 0, 10], [0.5, -45, 0, 8], [0.75, -5, 0, 10]])
+    both(run, "lower_arm", [[0, -70, 0, 0], [0.25, -80, 0, 0], [0.5, -100, 0, 0], [0.75, -85, 0, 0]])
+    both(run, "hand", [[0, 10, 0, -8], [0.5, -10, 0, -8]])
+    run.event(0, "step_l")
+    run.event(0.35, "step_r")
+    moves["run"] = run
+
+    var jump = Clip("jump", 0.6, false)
+    key_rows(jump, "hips", [[0, 0, -0.14, 0], [0.2, 0, 0.03, 0], [1, 0, 0.0, 0]], TRACK_MOVE)
+    key_rows(jump, "spine", [[0, 16, 0, 0], [0.2, -6, 0, 0], [1, 4, 0, 0]])
+    key_rows(jump, "chest", [[0, 6, 0, 0], [0.2, -4, 0, 0], [1, 2, 0, 0]])
+    key_rows(jump, "head", [[0, -14, 0, 0], [0.2, -6, 0, 0], [1, -4, 0, 0]])
+    key_rows(jump, "thigh_l", [[0, -38, 0, -2], [0.2, 4, 0, -2], [1, -42, 0, -4]])
+    key_rows(jump, "shin_l", [[0, 66, 0, 0], [0.2, 6, 0, 0], [1, 70, 0, 0]])
+    key_rows(jump, "foot_l", [[0, -26, 0, 0], [0.2, 32, 0, 0], [1, 10, 0, 0]])
+    key_rows(jump, "thigh_r", [[0, -38, 0, 2], [0.2, 6, 0, 2], [1, -12, 0, 4]])
+    key_rows(jump, "shin_r", [[0, 66, 0, 0], [0.2, 4, 0, 0], [1, 34, 0, 0]])
+    key_rows(jump, "foot_r", [[0, -26, 0, 0], [0.2, 34, 0, 0], [1, 22, 0, 0]])
+    both(jump, "upper_arm", [[0, 38, 0, 12], [0.2, -110, 0, 18], [1, -50, 0, 30]])
+    both(jump, "lower_arm", [[0, -20, 0, 0], [0.2, -18, 0, 0], [1, -40, 0, 0]])
+    moves["jump"] = jump
+
+    var fall = Clip("fall", 0.9, true)
+    key_rows(fall, "spine", [[0, -4, 0, 0], [0.5, -2, 0, 0]])
+    key_rows(fall, "head", [[0, 8, 0, 0], [0.5, 10, 0, 0]])
+    key_rows(fall, "thigh_l", [[0, -30, 0, -4], [0.5, -20, 0, -6]])
+    key_rows(fall, "shin_l", [[0, 48, 0, 0], [0.5, 38, 0, 0]])
+    key_rows(fall, "thigh_r", [[0, -6, 0, 4], [0.5, -12, 0, 6]])
+    key_rows(fall, "shin_r", [[0, 26, 0, 0], [0.5, 34, 0, 0]])
+    both(fall, "foot", [[0, 12, 0, 0], [0.5, 8, 0, 0]])
+    both(fall, "upper_arm", [[0, -20, 0, 70], [0.5, -10, 0, 82]], 0.25)
+    both(fall, "lower_arm", [[0, -30, 0, 10], [0.5, -16, 0, -8]], 0.25)
+    both(fall, "hand", [[0, 0, 0, 10], [0.5, 0, 0, -10]], 0.25)
+    moves["fall"] = fall
+
+    var land = Clip("land", 0.55, false)
+    key_rows(land, "hips", [[0, 0, -0.2, 0], [0.25, 0, -0.13, 0], [1, 0, -0.012, 0]], TRACK_MOVE)
+    key_rows(land, "spine", [[0, 24, 0, 0], [0.25, 14, 0, 0], [1, 2, 0, 0]])
+    key_rows(land, "chest", [[0, 10, 0, 0], [0.25, 6, 0, 0], [1, 0, 0, 0]])
+    key_rows(land, "head", [[0, -18, 0, 0], [0.25, -8, 0, 0], [1, -2, 0, 0]])
+    both(land, "thigh", [[0, -56, 0, -3], [0.25, -40, 0, -2], [1, -4, 0, 0]])
+    both(land, "shin", [[0, 96, 0, 0], [0.25, 70, 0, 0], [1, 7, 0, 0]])
+    both(land, "foot", [[0, -40, 0, 0], [0.25, -30, 0, 0], [1, -3, 0, 0]])
+    both(land, "upper_arm", [[0, -34, 0, 24], [0.25, -18, 0, 16], [1, 2, 0, 6]])
+    both(land, "lower_arm", [[0, -46, 0, 0], [0.25, -30, 0, 0], [1, -10, 0, 0]])
+    land.event(0, "land")
+    moves["land"] = land
+
+    var wave = Clip("wave", 1.4, true)
+    key_rows(wave, "chest", [[0, 0, -4, -3], [0.5, 0, -2, -4]])
+    key_rows(wave, "head", [[0, 0, -10, 5], [0.5, 2, -12, 3]])
+    key_rows(wave, "upper_arm_r", [[0, -12, 0, -158], [0.5, -16, 0, -152]])
+    key_rows(wave, "lower_arm_r", [[0, -10, 0, -22], [0.25, -12, 0, 26], [0.5, -10, 0, -22],
+        [0.75, -12, 0, 26]])
+    key_rows(wave, "hand_r", [[0.05, 0, 0, -14], [0.3, 0, 0, 14], [0.55, 0, 0, -14], [0.8, 0, 0, 14]])
+    key_rows(wave, "upper_arm_l", [[0, 4, 0, 8], [0.5, 2, 0, 10]])
+    key_rows(wave, "lower_arm_l", [[0, -14, 0, 0], [0.5, -16, 0, 0]])
+    moves["wave"] = wave
+
+    var attack = Clip("attack", 0.8, false)
+    key_rows(attack, "hips", [[0, 0, -0.012, 0], [0.22, 0, -0.06, 0], [0.34, 0, -0.08, 0],
+        [1, 0, -0.012, 0]], TRACK_MOVE)
+    key_rows(attack, "hips", [[0, 0, 0, 0], [0.22, 0, -8, 0], [0.34, 0, 8, 0], [0.5, 0, 9, 0],
+        [1, 0, 0, 0]])
+    key_rows(attack, "spine", [[0, 2, 0, 0], [0.22, 6, -10, 0], [0.34, 12, 10, 0], [0.5, 10, 12, 0],
+        [1, 2, 0, 0]])
+    key_rows(attack, "chest", [[0, 0, 0, 0], [0.22, 2, -14, 0], [0.34, 4, 14, 0], [0.5, 4, 16, 0],
+        [1, 0, 0, 0]])
+    key_rows(attack, "head", [[0, 0, 0, 0], [0.22, -4, 28, 0], [0.34, -6, -28, 0], [0.5, -6, -32, 0],
+        [1, 0, 0, 0]])
+    key_rows(attack, "upper_arm_r", [[0, 2, 0, -6], [0.22, 40, 0, -42], [0.34, -88, 0, -8],
+        [0.5, -78, 0, 12], [1, 2, 0, -6]])
+    key_rows(attack, "lower_arm_r", [[0, -10, 0, 0], [0.22, -110, 0, 0], [0.34, -4, 0, 0],
+        [0.5, -16, 0, 0], [1, -10, 0, 0]])
+    key_rows(attack, "hand_r", [[0, 0, 0, 0], [0.22, 20, 0, 0], [0.34, -10, 0, 0], [1, 0, 0, 0]])
+    key_rows(attack, "upper_arm_l", [[0, 2, 0, 6], [0.22, -46, 0, 12], [0.34, 28, 0, 16],
+        [1, 2, 0, 6]])
+    key_rows(attack, "lower_arm_l", [[0, -10, 0, 0], [0.22, -70, 0, 0], [0.34, -40, 0, 0],
+        [1, -10, 0, 0]])
+    both(attack, "thigh", [[0, -4, 0, 0], [0.22, -16, 0, -4], [0.34, -20, 0, -6], [1, -4, 0, 0]])
+    both(attack, "shin", [[0, 7, 0, 0], [0.22, 26, 0, 0], [0.34, 32, 0, 0], [1, 7, 0, 0]])
+    both(attack, "foot", [[0, -3, 0, 0], [0.22, -10, 0, 0], [0.34, -12, 0, 0], [1, -3, 0, 0]])
+    attack.event(0.27, "hit")
+    # The strike snaps out: the keys before it run in fast.
+    for t in attack.tracks do
+        for i, time in t.times do
+            if math.abs(time - 0.22 * attack.length) < 1e-6 do
+                t.eases[i] = EASE_IN
+            end
+        end
+    end
+    moves["attack"] = attack
+
+    var dance = Clip("dance", 2.0, true)
+    key_rows(dance, "hips", [[0, 0, -0.07, 0], [0.125, 0.02, -0.01, 0], [0.25, 0, -0.07, 0],
+        [0.375, -0.02, -0.01, 0], [0.5, 0, -0.07, 0], [0.625, 0.02, -0.01, 0], [0.75, 0, -0.07, 0],
+        [0.875, -0.02, -0.01, 0]], TRACK_MOVE)
+    key_rows(dance, "hips", [[0, 0, 10, 8], [0.25, 0, -10, -8], [0.5, 0, 10, 8], [0.75, 0, -10, -8]])
+    key_rows(dance, "spine", [[0, 4, -6, -5], [0.25, 4, 6, 5], [0.5, 4, -6, -5], [0.75, 4, 6, 5]])
+    key_rows(dance, "chest", [[0, 0, -6, -4], [0.25, 0, 6, 4], [0.5, 0, -6, -4], [0.75, 0, 6, 4]])
+    key_rows(dance, "head", [[0, 8, 0, 8], [0.125, -6, 0, 0], [0.25, 8, 0, -8], [0.375, -6, 0, 0],
+        [0.5, 8, 0, 8], [0.625, -6, 0, 0], [0.75, 8, 0, -8], [0.875, -6, 0, 0]])
+    both(dance, "upper_arm", [[0, -20, 0, 150], [0.25, -30, 0, 60], [0.5, -20, 0, 40],
+        [0.75, -30, 0, 60]], 0.5)
+    both(dance, "lower_arm", [[0, -30, 0, 30], [0.25, -60, 0, -10], [0.5, -80, 0, 0],
+        [0.75, -60, 0, -10]], 0.5)
+    both(dance, "thigh", [[0, -20, 0, -6], [0.125, -6, 0, -3], [0.25, -20, 0, -6], [0.375, -6, 0, -3],
+        [0.5, -20, 0, -6], [0.625, -6, 0, -3], [0.75, -20, 0, -6], [0.875, -6, 0, -3]])
+    both(dance, "shin", [[0, 36, 0, 0], [0.125, 12, 0, 0], [0.25, 36, 0, 0], [0.375, 12, 0, 0],
+        [0.5, 36, 0, 0], [0.625, 12, 0, 0], [0.75, 36, 0, 0], [0.875, 12, 0, 0]])
+    both(dance, "foot", [[0, -16, 0, 0], [0.125, -6, 0, 0], [0.25, -16, 0, 0], [0.375, -6, 0, 0],
+        [0.5, -16, 0, 0], [0.625, -6, 0, 0], [0.75, -16, 0, 0], [0.875, -6, 0, 0]])
+    moves["dance"] = dance
+    return moves
+end
+
+# --- Animation: the animator -----------------------------------------------------------------
+
+# A state of an Animator: one clip, or a blend of clips by a parameter (a blend space).
+class AnimState
+    string name
+    Clip[] clips
+    double[] at
+    string parameter
+    double speed = 1
+    double time = 0
+    # How far through, 0 to 1 (blend spaces keep their clips in step by it).
+    double phase = 0
+end
+# A layer of an Animator: a clip over some bones (from a bone down), replacing the base
+# animation there or adding to it.
+class AnimLayer
+    string name
+    bool[] mask
+    bool additive
+    Clip? clip = null
+    double time = 0
+    double speed = 1
+    double weight = 0
+    double target = 0
+    double fade = 0.2
+    bool loop = false
+end
+
+# Plays clips on a rig the way games do: states that crossfade smoothly into each other
+# (even when interrupted midway), blend spaces that mix clips by a parameter with their steps
+# kept in time (walk into run by speed), layers over part of the body (wave while walking),
+# events, and a little smoothing for motion that never snaps.
+#
+#     var anim = ap.Animator(rig)
+#     anim.add("idle", moves["idle"])
+#     anim.blend_space("move", "speed", [moves["walk"], moves["run"]], [1.4, 4])
+#     anim.add("jump", moves["jump"])
+#     anim.layer("arms", "chest")
+#     ...
+#     anim.set("speed", velocity.length())
+#     anim.play("move" if moving else "idle")
+#     if pressed_wave do anim.play_layer("arms", moves["wave"]) end
+#     anim.update()                     # poses the rig
+#     for e in anim.events() do ... end  # "step_l", "step_r", ...
+class Animator
+    Rig rig
+    # Seconds of smoothing over the final pose (0 for none): a little (0.03 to 0.08) softens
+    # every change of motion.
+    double smoothing = 0
+    # How fast everything plays.
+    double speed = 1
+    private map<string, AnimState> states = {}
+    private map<string, double> parameters = {}
+    private AnimState? current = null
+    private AnimState? previous = null
+    private double fading = 1
+    private double fade_length = 0
+    private Pose output = Pose(0)
+    private Pose before = Pose(0)
+    private Pose scratch = Pose(0)
+    private Pose other = Pose(0)
+    private Pose smoothed = Pose(0)
+    private bool frozen = false
+    private bool smoothed_ready = false
+    private AnimLayer[] layers = []
+    private string[] fired = []
+    private map<string, (function() returns void)[]> listeners = {}
+
+    constructor(Rig rig)
+        this.rig = rig
+    end
+    # A state that plays one clip, `speed` times as fast.
+    function add(string name, Clip clip, double speed = 1) returns AnimState
+        var state = AnimState(name, [clip], [0.0], "", speed)
+        this.states[name] = state
+        return state
+    end
+    # A state that blends clips by a parameter: at `at[i]` it plays clips[i] alone, and
+    # between two it mixes them, keeping them in step (a walk at 1.4 m/s and a run at 4).
+    function blend_space(string name, string parameter, Clip[] clips, double[] at,
+            double speed = 1) returns AnimState
+        if clips.length == 0 or clips.length != at.length do
+            throw ValueError("a blend space needs one position for each of its clips")
+        end
+        var state = AnimState(name, clips, at, parameter, speed)
+        this.states[name] = state
+        if not (parameter in this.parameters) do
+            this.parameters[parameter] = at[0]
+        end
+        return state
+    end
+    function set(string parameter, double value)
+        this.parameters[parameter] = value
+    end
+    function get(string parameter) returns double
+        return this.parameters[parameter] if parameter in this.parameters else 0.0
+    end
+    # Switches to a state, crossfading over `fade` seconds. Playing the state already playing
+    # does nothing unless `restart`.
+    function play(string name, double fade = 0.25, bool restart = false)
+        if not (name in this.states) do
+            throw ValueError("the animator has no state '{name}'")
+        end
+        var next = this.states[name]
+        var now = this.current
+        if now != null and now == next and not restart do
+            return
+        end
+        if now != null do
+            if this.fading < 1 do
+                # Interrupted midway: fade from the pose as it stands.
+                this.before.copy_from(this.output)
+                this.frozen = true
+            else do
+                this.frozen = false
+            end
+            this.previous = now
+            this.fading = 0 if fade > 0 else 1
+        end
+        this.fade_length = fade
+        next.time = 0
+        next.phase = 0
+        this.current = next
+    end
+    # The state playing (or fading in).
+    function state() returns string
+        var c = this.current
+        return c.name if c != null else ""
+    end
+    # Seconds into the current state.
+    function time() returns double
+        var c = this.current
+        return c.time if c != null else 0.0
+    end
+    # Whether the current state's clip has played to its end (never, for a loop).
+    function finished() returns bool
+        var c = this.current
+        if c == null do
+            return true
+        end
+        var clip = c.clips[0]
+        return not clip.loop and c.time >= clip.length
+    end
+    # How far through the current state, 0 to 1 (around again for each loop).
+    function progress() returns double
+        var c = this.current
+        if c == null do
+            return 0
+        end
+        if c.clips.length > 1 or c.clips[0].loop do
+            return c.phase - math.floor(c.phase)
+        end
+        return math.clamp(c.phase, 0.0, 1.0)
+    end
+    # A layer over the bones from `bone` down: clips played on it replace the base animation
+    # there, or add to it when `additive`.
+    function layer(string name, string bone, bool additive = false)
+        this.layers.push(AnimLayer(name, this.rig.below(bone), additive))
+    end
+    private function find_layer(string name) returns AnimLayer
+        for l in this.layers do
+            if l.name == name do
+                return l
+            end
+        end
+        throw ValueError("the animator has no layer '{name}'")
+    end
+    # Plays a clip on a layer, fading it in over `fade` seconds to `weight`.
+    function play_layer(string name, Clip clip, double fade = 0.2, double weight = 1,
+            double speed = 1)
+        var l = this.find_layer(name)
+        if l.clip != clip or l.target <= 0 do
+            l.time = 0
+        end
+        l.clip = clip
+        l.loop = clip.loop
+        l.target = weight
+        l.fade = fade
+        l.speed = speed
+    end
+    # Fades a layer out.
+    function stop_layer(string name, double fade = 0.2)
+        var l = this.find_layer(name)
+        l.target = 0
+        l.fade = fade
+    end
+    # Whether a layer is playing (and has not finished a clip that does not loop).
+    function layer_playing(string name) returns bool
+        var l = this.find_layer(name)
+        var clip = l.clip
+        return clip != null and l.target > 0 and (clip.loop or l.time < clip.length)
+    end
+    # Calls a function whenever an event passes.
+    function on(string event, function() returns void callback)
+        if not (event in this.listeners) do
+            (function() returns void)[] none = []
+            this.listeners[event] = none
+        end
+        this.listeners[event].push(callback)
+    end
+    # The events passed in the last update.
+    function events() returns string[]
+        return this.fired
+    end
+    # Moves everything on by `dt` seconds (delta() unless given) and poses the rig.
+    function update(double dt = -1)
+        var h = (dt if dt >= 0 else delta()) * this.speed
+        var count = this.rig.bones.length
+        this.output.resize(count)
+        this.scratch.resize(count)
+        this.other.resize(count)
+        this.before.resize(count)
+        this.fired = []
+        var now = this.current
+        if now == null do
+            this.output.reset()
+        else do
+            this.advance(now, h, true)
+            this.pose_of(now, this.output)
+            if this.fading < 1 do
+                this.fading = math.min(this.fading + h / math.max(this.fade_length, 1e-4), 1.0)
+                var was = this.previous
+                if this.frozen do
+                    this.other.copy_from(this.before)
+                else if was != null do
+                    this.advance(was, h, false)
+                    this.pose_of(was, this.other)
+                end
+                # Fade from the old pose to the new along an S curve.
+                this.other.blend(this.output, smooth(this.fading))
+                this.output.copy_from(this.other)
+                if this.fading >= 1 do
+                    this.previous = null
+                    this.frozen = false
+                end
+            end
+        end
+        for l in this.layers do
+            var step = h / math.max(l.fade, 1e-4)
+            if l.weight < l.target do
+                l.weight = math.min(l.weight + step, l.target)
+            else do
+                l.weight = math.max(l.weight - step, l.target)
+            end
+            var clip = l.clip
+            if clip == null or l.weight <= 0 do
+                continue
+            end
+            var from = l.time
+            l.time += h * l.speed
+            if not clip.loop and l.time >= clip.length do
+                l.time = clip.length
+                l.target = 0
+            end
+            this.fired.extend(clip.events_between(from, l.time))
+            this.scratch.reset()
+            clip.sample_keys(this.rig, l.time, this.scratch)
+            if l.additive do
+                this.output.add(this.scratch, l.weight, l.mask)
+            else do
+                this.output.blend(this.scratch, smooth(l.weight), l.mask, true)
+            end
+        end
+        if this.smoothing > 0 and this.smoothed_ready and h > 0 do
+            var keep = math.exp(-h / this.smoothing)
+            this.smoothed.blend(this.output, 1 - keep)
+        else do
+            this.smoothed.copy_from(this.output)
+            this.smoothed_ready = true
+        end
+        this.rig.pose.copy_from(this.smoothed)
+        for e in this.fired do
+            if e in this.listeners do
+                for callback in this.listeners[e] do
+                    callback()
+                end
+            end
+        end
+    end
+    private function weights(AnimState state) returns double[]
+        double[] w = []
+        for i in 0..<state.clips.length do
+            w.push(0.0)
+        end
+        if state.clips.length == 1 do
+            w[0] = 1
+            return w
+        end
+        var x = this.get(state.parameter)
+        var n = state.at.length
+        if x <= state.at[0] do
+            w[0] = 1
+        else if x >= state.at[n - 1] do
+            w[n - 1] = 1
+        else do
+            for i in 0..<n - 1 do
+                if x >= state.at[i] and x <= state.at[i + 1] do
+                    var span = state.at[i + 1] - state.at[i]
+                    var u = (x - state.at[i]) / span if span > 1e-9 else 0.0
+                    w[i] = 1 - u
+                    w[i + 1] = u
+                    break
+                end
+            end
+        end
+        return w
+    end
+    private function advance(AnimState state, double h, bool report)
+        var w = this.weights(state)
+        double length = 0
+        for i, clip in state.clips do
+            length += clip.length * w[i]
+        end
+        var from_phase = state.phase
+        state.time += h * state.speed
+        if length > 0 do
+            state.phase += h * state.speed / length
+        end
+        var single = state.clips.length == 1
+        if single and not state.clips[0].loop do
+            state.phase = math.min(state.phase, 1.0)
+        end
+        if not report do
+            return
+        end
+        # Events of the clip that leads the blend.
+        var lead = 0
+        for i in 0..<w.length do
+            if w[i] > w[lead] do
+                lead = i
+            end
+        end
+        var clip = state.clips[lead]
+        this.fired.extend(clip.events_between(from_phase * clip.length, state.phase * clip.length))
+    end
+    private function pose_of(AnimState state, Pose into)
+        var w = this.weights(state)
+        into.reset()
+        var placed = false
+        for i, clip in state.clips do
+            if w[i] <= 0 do
+                continue
+            end
+            var t = state.phase * clip.length
+            if not placed do
+                clip.sample_keys(this.rig, t, into)
+                placed = true
+            else do
+                this.scratch.reset()
+                clip.sample_keys(this.rig, t, this.scratch)
+                # Running total: mixing in the next clip by its share of what is mixed so far.
+                double so_far = 0
+                for j in 0..i do
+                    so_far += w[j]
+                end
+                into.blend(this.scratch, w[i] / math.max(so_far, 1e-9))
+            end
+        end
+    end
+end
+
 # --- Sound -----------------------------------------------------------------------------------
 
 const int WAVE_SINE = 0
@@ -2848,6 +5924,11 @@ function pause_music(bool paused = true)
 end
 function music_volume(double volume)
     nat.ap_music_volume(volume)
+end
+# How fast the music plays, and so how high: 1 as recorded, 1.25 a quarter faster, 0.5 half
+# speed and an octave down. It stays set for the tracks played after.
+function music_speed(double ratio)
+    nat.ap_music_speed(ratio)
 end
 # Whether music is playing (false after a track that does not loop ends).
 function music_playing() returns bool

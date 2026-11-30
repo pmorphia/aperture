@@ -1,0 +1,193 @@
+# Navigation: grids of where a walker fits, paths around walls and over floors, costs, and
+# following a path with a Body.
+import "../aperture.fw" as ap
+import math
+import testing
+
+# A room 20 by 20 with a wall across the middle, open only at its east end.
+private function walled() returns ap.World
+    var w = ap.World()
+    w.add_box(ap.Vec3(-10, -1, -10), ap.Vec3(10, 0, 10))
+    w.add_box(ap.Vec3(-10, 0, -0.25), ap.Vec3(6, 3, 0.25))
+    return w
+end
+private function box_of() returns ap.Vec3[]
+    return [ap.Vec3(-10, -1, -10), ap.Vec3(10, 6, 10)]
+end
+private function near(double a, double b, double tolerance = 0.3) returns bool
+    return math.abs(a - b) <= tolerance
+end
+
+function test_grid_fills_the_floor
+    var w = ap.World()
+    w.add_box(ap.Vec3(-5, -1, -5), ap.Vec3(5, 0, 5))
+    var nav = ap.NavGrid(w, ap.Vec3(-5, -1, -5), ap.Vec3(5, 4, 5), 0.5)
+    testing.assert_equal(nav.count(), 400)                        # 20 by 20 cells, all open
+    testing.assert(nav.walkable(ap.Vec3(1, 0, 1)))
+    testing.assert(not nav.walkable(ap.Vec3(1, 3, 1)))            # in the air
+end
+
+function test_walls_take_room
+    var w = walled()
+    var b = box_of()
+    var nav = ap.NavGrid(w, b[0], b[1], 0.5, 0.4)
+    testing.assert(not nav.walkable(ap.Vec3(0, 0, 0)))            # in the wall
+    testing.assert(not nav.walkable(ap.Vec3(0, 0, 0.4)))          # too close to it to fit
+    testing.assert(nav.walkable(ap.Vec3(0, 0, 1)))
+    # The nearest place to stand to a point in the wall is beside it.
+    var p = nav.nearest(ap.Vec3(0, 0, 0))
+    testing.assert(p != null)
+    if p != null do
+        testing.assert(math.abs(p.z) > 0.5 and math.abs(p.z) < 1.2)
+        testing.assert(near(p.y, 0, 0.01))
+    end
+end
+
+function test_path_goes_around_the_wall
+    var w = walled()
+    var b = box_of()
+    var nav = ap.NavGrid(w, b[0], b[1])
+    var path = nav.find(ap.Vec3(-5, 0, -3), ap.Vec3(-5, 0, 3))
+    testing.assert(path.found())
+    var points = path.points
+    testing.assert(near(points[0].x, -5, 0.01) and near(points[0].z, -3, 0.01))
+    var last = points[points.length - 1]
+    testing.assert(near(last.x, -5, 0.01) and near(last.z, 3, 0.01))
+    # Around the east end (past x 6), and nowhere through the wall.
+    var east = -100.0
+    for p in points do
+        east = math.max(east, p.x)
+    end
+    testing.assert(east > 6)
+    for i in 1..<points.length do
+        var a = points[i - 1]
+        var c = points[i]
+        testing.assert(w.sees(a + ap.Vec3(0, 0.5, 0), c + ap.Vec3(0, 0.5, 0)))
+    end
+    # Smoothed: a few corners, not a cell at a time.
+    testing.assert(points.length <= 5)
+    var rough = nav.find(ap.Vec3(-5, 0, -3), ap.Vec3(-5, 0, 3), false)
+    testing.assert(rough.points.length > 20)
+    testing.assert(path.length() <= rough.length() + 0.01)
+    testing.assert(path.length() > 22 and path.length() < 26)      # about 11 + 11 + 3 across
+end
+
+function test_straight_when_clear
+    var w = walled()
+    var b = box_of()
+    var nav = ap.NavGrid(w, b[0], b[1])
+    var path = nav.find(ap.Vec3(-8, 0, 3), ap.Vec3(8, 0, 6))
+    testing.assert(path.found())
+    testing.assert_equal(path.points.length, 2)
+end
+
+function test_no_way_through
+    var w = walled()
+    w.add_box(ap.Vec3(6, 0, -0.25), ap.Vec3(10, 3, 0.25))        # closes the gap
+    var b = box_of()
+    var nav = ap.NavGrid(w, b[0], b[1])
+    var path = nav.find(ap.Vec3(0, 0, -5), ap.Vec3(0, 0, 5))
+    testing.assert(not path.found())
+    # As near as it gets: against the wall's south side.
+    var stop = path.points[path.points.length - 1]
+    testing.assert(stop.z < 0 and stop.z > -1.5)
+    testing.assert_equal(nav.find(ap.Vec3(0, 0, -5), ap.Vec3(0, 0, 5), true, false).points.length, 0)
+end
+
+function test_rebuild_after_the_world_changes
+    var w = walled()
+    var door = w.add_box(ap.Vec3(6, 0, -0.25), ap.Vec3(10, 3, 0.25))
+    var b = box_of()
+    var nav = ap.NavGrid(w, b[0], b[1])
+    testing.assert(not nav.find(ap.Vec3(0, 0, -5), ap.Vec3(0, 0, 5)).found())
+    w.enable(door, false)
+    nav.rebuild()
+    testing.assert(nav.find(ap.Vec3(0, 0, -5), ap.Vec3(0, 0, 5)).found())
+end
+
+function test_costs_and_blocks
+    var w = ap.World()
+    w.add_box(ap.Vec3(-10, -1, -10), ap.Vec3(10, 0, 10))
+    var nav = ap.NavGrid(w, ap.Vec3(-10, -1, -10), ap.Vec3(10, 4, 10))
+    var straight = nav.find(ap.Vec3(-6, 0, 0), ap.Vec3(6, 0, 0))
+    testing.assert(near(straight.length(), 12, 0.01))
+    # Mud in the middle: the way goes around it.
+    nav.cost(ap.Vec3(-2, -1, -3), ap.Vec3(2, 1, 3), 10)
+    var around = nav.find(ap.Vec3(-6, 0, 0), ap.Vec3(6, 0, 0))
+    testing.assert(around.found())
+    testing.assert(around.length() > 12.5)
+    for p in around.points do
+        testing.assert(not (math.abs(p.x) < 1.9 and math.abs(p.z) < 2.9))
+    end
+    # Blocked from wall to wall: no way at all.
+    nav.block(ap.Vec3(-1, -1, -10), ap.Vec3(1, 1, 10))
+    testing.assert(not nav.find(ap.Vec3(-6, 0, 0), ap.Vec3(6, 0, 0)).found())
+    testing.assert(not nav.walkable(ap.Vec3(0, 0, 0)))
+    nav.rebuild()
+    testing.assert(nav.find(ap.Vec3(-6, 0, 0), ap.Vec3(6, 0, 0)).found())
+end
+
+function test_stairs_and_upper_floors
+    var w = ap.World()
+    w.add_box(ap.Vec3(-10, -1, -10), ap.Vec3(10, 0, 10))
+    # A platform 1.2 high, reached by four steps of 0.3 on its south side.
+    w.add_box(ap.Vec3(-3, 0, -6), ap.Vec3(3, 1.2, -2))
+    for k in 0..<4 do
+        w.add_box(ap.Vec3(-1, 0, -2), ap.Vec3(1, 0.3 * double(k + 1), -2 + 0.5 * double(4 - k)))
+    end
+    var nav = ap.NavGrid(w, ap.Vec3(-10, -1, -10), ap.Vec3(10, 5, 10), 0.25, 0.3)
+    testing.assert(nav.walkable(ap.Vec3(0, 1.2, -4)))
+    var up = nav.find(ap.Vec3(6, 0, 6), ap.Vec3(0, 1.2, -4))
+    testing.assert(up.found())
+    var top = up.points[up.points.length - 1]
+    testing.assert(near(top.y, 1.2, 0.01))
+    # Up by the stairs: the path's last turn is near them, not over the platform's sides.
+    var climbed = false
+    for p in up.points do
+        if p.y > 0.1 and p.y < 1.1 do
+            climbed = true
+        end
+    end
+    testing.assert(climbed)
+    # A wall too high to step onto stops a path that would climb it.
+    var blocked = ap.World()
+    blocked.add_box(ap.Vec3(-10, -1, -10), ap.Vec3(10, 0, 10))
+    blocked.add_box(ap.Vec3(-3, 0, -6), ap.Vec3(3, 1.2, -2))
+    var nav2 = ap.NavGrid(blocked, ap.Vec3(-10, -1, -10), ap.Vec3(10, 5, 10), 0.25, 0.3)
+    testing.assert(nav2.walkable(ap.Vec3(0, 1.2, -4)))
+    testing.assert(not nav2.find(ap.Vec3(6, 0, 6), ap.Vec3(0, 1.2, -4)).found())
+end
+
+function test_floors_under_floors
+    var w = ap.World()
+    w.add_box(ap.Vec3(-10, -1, -10), ap.Vec3(10, 0, 10))
+    w.add_box(ap.Vec3(-2, 3, -10), ap.Vec3(2, 3.3, 10))            # a bridge overhead
+    var nav = ap.NavGrid(w, ap.Vec3(-10, -1, -10), ap.Vec3(10, 6, 10))
+    testing.assert(nav.walkable(ap.Vec3(0, 0, 0)))                 # under it
+    testing.assert(nav.walkable(ap.Vec3(0, 3.3, 0)))               # on it
+    var path = nav.find(ap.Vec3(-6, 0, 0), ap.Vec3(6, 0, 0))
+    testing.assert(path.found())
+    for p in path.points do
+        testing.assert(p.y < 0.1)
+    end
+end
+
+function test_follower_walks_a_body_around_the_wall
+    var w = walled()
+    var b = box_of()
+    var nav = ap.NavGrid(w, b[0], b[1])
+    var follow = ap.PathFollower(nav)
+    var body = ap.Body(ap.Vec3(-5, 0, -3))
+    var goal = ap.Vec3(-5, 0, 3)
+    var dt = 1.0 / 60
+    for i in 0..<1200 do
+        var way = follow.direction(body.position, goal, dt)
+        body.velocity = ap.Vec3(way.x * 4, body.velocity.y, way.z * 4)
+        body.move(w, body.velocity * dt)
+        if follow.arrived(body.position) do
+            break
+        end
+    end
+    testing.assert(follow.arrived(body.position))
+    testing.assert((body.position - goal).length() < 0.6)
+end

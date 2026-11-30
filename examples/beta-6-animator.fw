@@ -1,0 +1,488 @@
+# An animation editor in Aperture itself: pose a character and key it on a timeline, with no
+# other program needed. It edits the clips of humanoid_moves() (and any you make) and saves
+# them to beta-6-animator.anim.toml beside this file, which a game loads with
+# ap.load_clips(path), and which reloads while the game runs whenever you save again.
+#
+#   Click a joint (or a name on the left) to pick a bone.
+#   Drag with the left button to turn it: across turns it around y, up and down around x, and
+#   across with Shift held around z. Hold Alt (or M) to move it instead (the hips, mostly).
+#   Turning or moving sets a key at the playhead; K keys the whole pose there.
+#   The timeline: click or drag to scrub, Space plays, the arrow keys step a frame (1/30 s),
+#   Home goes to the start. Delete takes away the picked bone's key at the playhead, and C
+#   changes its easing (smooth, linear, step, in, out, in_out, back, elastic, bounce).
+#   [ and ] shorten and lengthen the clip, L switches looping, O shows the poses of the keys
+#   before and after as ghosts, P plays the cape and hair physics, B shows the bones.
+#   N makes a new clip from the pose at the playhead, U copies the clip, R mirrors it (left
+#   and right swapped), Ctrl+Z undoes, Ctrl+S saves. Right drag turns the view, the wheel zooms.
+#
+#     flywheel examples/beta-6-animator.fw
+import "../aperture.fw" as ap
+import math
+import fs
+
+ap.open("Aperture beta-6: animator", 1280, 720, ap.RESIZABLE)
+ap.shadows(true, 2048, 0.6)
+var sky = ap.Sky()
+sky.time(10.5)
+sky.clouds = 0.3
+ap.use_sky(sky)
+var fx = ap.Effects.preset("realistic")
+fx.haze = 0
+fx.volumetric = 0
+fx.sunrays = 0
+fx.vignette = 0.15
+ap.use_effects(fx)
+
+var path = fs.join(__dir__, "beta-6-animator.anim.toml")
+
+# --- The character ---------------------------------------------------------------------------
+var rig = ap.humanoid()
+var hair = ap.Material(ap.Color(70, 44, 30), 0, 0.7)
+rig.bone("tail_1", "head", ap.Vec3(0, 0.22, -0.12), ap.Vec3(55, 0, 0))
+rig.bone("tail_2", "tail_1", ap.Vec3(0, -0.09, 0))
+rig.bone("tail_3", "tail_2", ap.Vec3(0, -0.09, 0))
+rig.find("tail_3").tip = ap.Vec3(0, -0.08, 0)
+rig.part("tail_1", ap.limb(0.1, 0.045, 0.04), hair)
+rig.part("tail_2", ap.limb(0.1, 0.04, 0.03), hair)
+rig.part("tail_3", ap.limb(0.09, 0.03, 0.012), hair)
+rig.dangle(["tail_1", "tail_2", "tail_3"], 0.06, 0.05, 9.8)
+var cape = ap.Cloth(9, 12, 0.48, 0.9)
+cape.material = ap.Material(ap.Color(40, 90, 70), 0, 0.85)
+rig.cape(cape, "chest", ap.Vec3(0.17, 0.24, -0.1), ap.Vec3(-0.17, 0.24, -0.1))
+var bones = rig.bone_names()
+
+# --- The clips -------------------------------------------------------------------------------
+ap.Clip[] clips = []
+var built_in = ap.humanoid_moves()
+for name in ["idle", "walk", "run", "jump", "fall", "land", "wave", "attack", "dance"] do
+    clips.push(built_in[name])
+end
+if fs.exists(path) do
+    for name, clip in ap.load_clips(path) do
+        var found = false
+        for i, c in clips do
+            if c.name == name do
+                clips[i] = clip
+                found = true
+            end
+        end
+        if not found do
+            clips.push(clip)
+        end
+    end
+end
+var current = 0
+var selected = "upper_arm_r"
+var playhead = 0.0
+var playing = false
+var ghosts = false
+var physics = false
+var show_bones = true
+var message = "Ctrl+S saves to {fs.basename(path)}"
+var message_time = 0.0
+ap.Clip[] undo_clips = []
+string[] undo_names = []
+
+function say(string text)
+    message = text
+    message_time = ap.time()
+end
+function clip() returns ap.Clip
+    return clips[current]
+end
+# Remembers the current clip as it is, for Ctrl+Z.
+function remember()
+    undo_clips.push(clip().copy())
+    undo_names.push(clip().name)
+    if undo_clips.length > 100 do
+        undo_clips.remove_at(0)
+        undo_names.remove_at(0)
+    end
+end
+function snap(double t) returns double
+    return math.round(t * 30) / 30
+end
+function find_track(string bone, int kind) returns ap.Track?
+    for t in clip().tracks do
+        if t.bone == bone and t.kind == kind do
+            return t
+        end
+    end
+    return null
+end
+# The key of a bone at the playhead, if there is one: its index in its track.
+function key_here(string bone, int kind) returns int
+    var t = find_track(bone, kind)
+    if t == null do
+        return -1
+    end
+    for i, time in t.times do
+        if math.abs(time - playhead) < 1e-4 do
+            return i
+        end
+    end
+    return -1
+end
+function value_now(string bone, int kind) returns ap.Vec3
+    var t = find_track(bone, kind)
+    var i = key_here(bone, kind)
+    if t != null and i >= 0 do
+        return t.values[i]
+    end
+    return clip().turn_of(bone, playhead) if kind == ap.TRACK_TURN else clip().move_of(bone, playhead)
+end
+function set_key(string bone, int kind, ap.Vec3 value)
+    var t = find_track(bone, kind)
+    var i = key_here(bone, kind)
+    var ease = t.eases[i] if t != null and i >= 0 else ap.EASE_SMOOTH
+    if kind == ap.TRACK_TURN do
+        clip().key(bone, playhead, value, ease)
+    else do
+        clip().move(bone, playhead, value, ease)
+    end
+end
+
+# --- The view --------------------------------------------------------------------------------
+var yaw = 30.0
+var pitch = 10.0
+var distance = 3.6
+var ground = ap.plane(30, 30)
+var floor_m = ap.Material(ap.Color(150, 150, 156), 0, 0.9)
+var dragging_bone = false
+var last_mouse = ap.Vec2(0, 0)
+var scrubbing = false
+var panel = 200.0
+var timeline_top = 0.0
+
+function skeleton(ap.Color color, string mark)
+    for b in rig.bones do
+        var at = ap.project(rig.position(b.name))
+        if b.parent >= 0 do
+            ap.line(ap.project(rig.position(rig.bones[b.parent].name)).x,
+                ap.project(rig.position(rig.bones[b.parent].name)).y, at.x, at.y, 2, color)
+        end
+        if b.name == mark do
+            ap.circle(at.x, at.y, 7, ap.Color(80, 255, 140))
+        end
+        ap.circle(at.x, at.y, 3, color)
+    end
+end
+function timeline_x(double t) returns double
+    return panel + 30 + t / math.max(clip().length, 0.001) * (ap.width() - panel - 60)
+end
+function timeline_time(double x) returns double
+    var t = (x - panel - 30) / (ap.width() - panel - 60) * clip().length
+    return math.clamp(snap(t), 0.0, clip().length)
+end
+
+while ap.frame() do
+    timeline_top = ap.height() - 110
+    var ctrl = ap.key_down(ap.KEY_LEFT_CONTROL) or ap.key_down(ap.KEY_RIGHT_CONTROL)
+    var shift = ap.key_down(ap.KEY_LEFT_SHIFT) or ap.key_down(ap.KEY_RIGHT_SHIFT)
+    if ap.key_pressed(ap.KEY_ESCAPE) do
+        ap.quit()
+    end
+
+    # --- Keys ---
+    if ctrl and ap.key_pressed(ap.KEY_S) do
+        ap.save_clips(path, clips)
+        say("saved {clips.length} clips to {fs.basename(path)}")
+    else if ctrl and ap.key_pressed(ap.KEY_Z) do
+        if undo_clips.length > 0 do
+            var back = undo_clips.pop()
+            var name = undo_names.pop()
+            for c in clips do
+                if c.name == name do
+                    c.replace(back)
+                end
+            end
+            say("undone")
+        end
+    else do
+        if ap.key_pressed(ap.KEY_SPACE) do
+            playing = not playing
+        end
+        if ap.key_pressed(ap.KEY_RIGHT) do
+            playing = false
+            playhead = math.min(snap(playhead + 1.0 / 30), clip().length)
+        end
+        if ap.key_pressed(ap.KEY_LEFT) do
+            playing = false
+            playhead = math.max(snap(playhead - 1.0 / 30), 0.0)
+        end
+        if ap.key_pressed(ap.KEY_HOME) do
+            playhead = 0
+        end
+        if ap.key_pressed(ap.KEY_K) do
+            remember()
+            for b in bones do
+                if not b.starts_with("tail") do
+                    set_key(b, ap.TRACK_TURN, value_now(b, ap.TRACK_TURN))
+                end
+            end
+            say("keyed the whole pose at {playhead:.2f} s")
+        end
+        if ap.key_pressed(ap.KEY_DELETE) or ap.key_pressed(ap.KEY_BACKSPACE) do
+            remember()
+            clip().remove_key(selected, playhead)
+            say("removed {selected}'s key at {playhead:.2f} s")
+        end
+        if ap.key_pressed(ap.KEY_C) do
+            for kind in [ap.TRACK_TURN, ap.TRACK_MOVE] do
+                var t = find_track(selected, kind)
+                var i = key_here(selected, kind)
+                if t != null and i >= 0 do
+                    remember()
+                    t.eases[i] = (t.eases[i] + 1) % 9
+                    say("easing: {["smooth", "linear", "step", "in", "out", "in_out", "back", "elastic", "bounce"][t.eases[i]]}")
+                end
+            end
+        end
+        if ap.key_pressed(ap.KEY_LEFT_BRACKET) do
+            remember()
+            clip().length = math.max(snap(clip().length - 0.1), 0.1)
+            playhead = math.min(playhead, clip().length)
+        end
+        if ap.key_pressed(ap.KEY_RIGHT_BRACKET) do
+            remember()
+            clip().length = snap(clip().length + 0.1)
+        end
+        if ap.key_pressed(ap.KEY_L) do
+            remember()
+            clip().loop = not clip().loop
+        end
+        if ap.key_pressed(ap.KEY_O) do
+            ghosts = not ghosts
+        end
+        if ap.key_pressed(ap.KEY_P) do
+            physics = not physics
+        end
+        if ap.key_pressed(ap.KEY_B) do
+            show_bones = not show_bones
+        end
+        if ap.key_pressed(ap.KEY_N) or ap.key_pressed(ap.KEY_U) or ap.key_pressed(ap.KEY_R) do
+            ap.Clip made = clip().mirrored() if ap.key_pressed(ap.KEY_R) else clip().copy()
+            if ap.key_pressed(ap.KEY_N) do
+                # A new clip holding the pose at the playhead.
+                made = ap.Clip("pose", 1, true)
+                for b in bones do
+                    made.key(b, 0, value_now(b, ap.TRACK_TURN))
+                end
+            end
+            var base = made.name if ap.key_pressed(ap.KEY_R) else ("new" if ap.key_pressed(ap.KEY_N) else clip().name + "_copy")
+            var name = base
+            var n = 2
+            while (clips which .name == name).length > 0 do
+                name = "{base}_{n}"
+                n += 1
+            end
+            made.name = name
+            clips.push(made)
+            current = clips.length - 1
+            playhead = 0
+            say("made '{name}'")
+        end
+    end
+    if playing do
+        playhead += ap.delta()
+        if playhead > clip().length do
+            playhead = playhead % clip().length if clip().loop else 0.0
+        end
+    end
+
+    # --- The mouse ---
+    var mouse = ap.mouse()
+    var in_view = mouse.x > panel and mouse.y < timeline_top
+    if ap.mouse_down(ap.MOUSE_RIGHT) do
+        yaw -= ap.mouse_delta().x * 0.3
+        pitch = math.clamp(pitch + ap.mouse_delta().y * 0.3, -20.0, 80.0)
+    end
+    if in_view do
+        distance = math.clamp(distance - ap.wheel().y * 0.25, 1.2, 10.0)
+    end
+    if ap.mouse_pressed() do
+        if mouse.x < panel do
+            # The lists: clips, then bones.
+            var row = int((mouse.y - 40) // 18)
+            if row >= 0 and row < clips.length do
+                current = row
+                playhead = math.min(playhead, clip().length)
+            end
+            var bone_row = int((mouse.y - (60 + double(clips.length) * 18)) // 16)
+            if bone_row >= 0 and bone_row < bones.length do
+                selected = bones[bone_row]
+            end
+        else if mouse.y >= timeline_top do
+            scrubbing = true
+            playing = false
+        else do
+            # A joint on screen near the mouse picks its bone; otherwise drag the picked one.
+            var best = 14.0
+            var picked = ""
+            for b in bones do
+                var at = ap.project(rig.position(b))
+                var d = (at - mouse).length()
+                if d < best do
+                    best = d
+                    picked = b
+                end
+            end
+            if picked != "" and picked != selected do
+                selected = picked
+            else do
+                dragging_bone = true
+                playing = false
+                last_mouse = mouse
+                remember()
+            end
+        end
+    end
+    if not ap.mouse_down() do
+        dragging_bone = false
+        scrubbing = false
+    end
+    if scrubbing do
+        playhead = timeline_time(mouse.x)
+    end
+    var d = mouse - last_mouse
+    last_mouse = mouse
+    if dragging_bone do
+        playhead = snap(playhead)
+        if ap.key_down(ap.KEY_LEFT_ALT) or ap.key_down(ap.KEY_M) do
+            var v = value_now(selected, ap.TRACK_MOVE)
+            var change = ap.Vec3(d.x * 0.002, -d.y * 0.002, 0) if not shift else ap.Vec3(0, 0, d.x * 0.002)
+            set_key(selected, ap.TRACK_MOVE, v + change)
+        else if d.x != 0 or d.y != 0 do
+            var v = value_now(selected, ap.TRACK_TURN)
+            var change = ap.Vec3(d.y * 0.5, 0, 0)
+            if shift do
+                change = change + ap.Vec3(0, 0, -d.x * 0.5)
+            else do
+                change = change + ap.Vec3(0, d.x * 0.5, 0)
+            end
+            set_key(selected, ap.TRACK_TURN, v + change)
+        end
+    end
+
+    # --- Posing ---
+    var c = clip()
+    c.sample(rig, playhead)
+    rig.place(ap.Vec3(0, 0, 0), 0)
+    if physics and playing do
+        rig.simulate()
+    else do
+        rig.simulate(0)
+    end
+    var times = c.key_times()
+    var before = -1.0
+    var after = -1.0
+    for t in times do
+        if t < playhead - 1e-4 do
+            before = t
+        end
+        if t > playhead + 1e-4 and after < 0 do
+            after = t
+        end
+    end
+
+    var camera = ap.orbit(ap.Vec3(0, 0.95, 0), yaw, pitch, distance)
+    ap.clear(ap.Color(70, 76, 90))
+    ap.scene_3d(camera, function()
+        if not ap.casting_shadows() do
+            ap.draw_material(ground, floor_m, ap.Vec3(0, 0, 0))
+            ap.grid(20, 0.5, ap.Color(120, 120, 130, 120))
+        end
+        rig.draw()
+    end, 4)
+
+    # The skeleton over the picture (in 2D, so it shows through the body): the keys before
+    # and after as ghosts, then the pose, with the picked joint marked.
+    if ghosts do
+        var saved = ap.Pose(0)
+        saved.copy_from(rig.pose)
+        if before >= 0 do
+            c.sample(rig, before)
+            skeleton(ap.Color(120, 200, 255, 150), "")
+        end
+        if after >= 0 do
+            c.sample(rig, after)
+            skeleton(ap.Color(255, 140, 120, 150), "")
+        end
+        rig.pose.copy_from(saved)
+    end
+    if show_bones do
+        skeleton(ap.Color(255, 220, 80, 220), selected)
+    end
+
+    # --- The panels ---
+    ap.rect(0, 0, panel, ap.height(), ap.Color(24, 26, 32, 235))
+    ap.text("CLIPS", 12, 16, 14, ap.Color(160, 170, 190))
+    for i, k in clips do
+        var y = 40 + double(i) * 18
+        if i == current do
+            ap.rect(4, y - 3, panel - 8, 18, ap.Color(60, 90, 150))
+        end
+        ap.text("{k.name}{" (loop)" if k.loop else ""}", 12, y, 14)
+    end
+    var list_top = 60 + double(clips.length) * 18
+    ap.text("BONES", 12, list_top - 18, 14, ap.Color(160, 170, 190))
+    var keyed = c.bones()
+    for i, b in bones do
+        var y = list_top + double(i) * 16
+        if b == selected do
+            ap.rect(4, y - 2, panel - 8, 16, ap.Color(40, 120, 80))
+        end
+        ap.text(b, 12, y, 13, ap.WHITE if b in keyed else ap.Color(150, 150, 160))
+    end
+
+    # The timeline.
+    var w = ap.width()
+    ap.rect(panel, timeline_top, w - panel, 110, ap.Color(24, 26, 32, 235))
+    var left = timeline_x(0)
+    var right = timeline_x(c.length)
+    ap.line(left, timeline_top + 30, right, timeline_top + 30, 1, ap.Color(110, 110, 120))
+    var frames = int(c.length * 30)
+    for f in 0..frames do
+        var x = timeline_x(double(f) / 30)
+        var tall = 8.0 if f % 30 == 0 else 4.0 if f % 5 == 0 else 2.0
+        ap.line(x, timeline_top + 30 - tall, x, timeline_top + 30, 1, ap.Color(110, 110, 120))
+        if f % 15 == 0 do
+            ap.text("{double(f) / 30:.1f}", x - 8, timeline_top + 10, 12, ap.Color(150, 150, 160))
+        end
+    end
+    for t in times do
+        ap.rect(timeline_x(t) - 1, timeline_top + 36, 2, 8, ap.Color(170, 170, 180))
+    end
+    for kind in [ap.TRACK_TURN, ap.TRACK_MOVE] do
+        var track = find_track(selected, kind)
+        if track != null do
+            for t in track.times do
+                var x = timeline_x(t)
+                var y = timeline_top + 58 + (14.0 if kind == ap.TRACK_MOVE else 0.0)
+                ap.polygon([ap.Vec2(x, y - 6), ap.Vec2(x + 6, y), ap.Vec2(x, y + 6), ap.Vec2(x - 6, y)],
+                    ap.Color(255, 200, 80) if kind == ap.TRACK_TURN else ap.Color(120, 200, 255))
+            end
+        end
+    end
+    var head = timeline_x(playhead)
+    ap.line(head, timeline_top + 4, head, timeline_top + 100, 2, ap.Color(90, 255, 150))
+    var turn = value_now(selected, ap.TRACK_TURN)
+    var moved = value_now(selected, ap.TRACK_MOVE)
+    var here = key_here(selected, ap.TRACK_TURN)
+    var track = find_track(selected, ap.TRACK_TURN)
+    var ease = "-"
+    if track != null and here >= 0 do
+        ease = ["smooth", "linear", "step", "in", "out", "in_out", "back", "elastic", "bounce"][track.eases[here]]
+    end
+    ap.text("{c.name}  {playhead:.2f} / {c.length:.2f} s  {"playing" if playing else "paused"}   " +
+        "{selected}: turn {turn.x:.0f} {turn.y:.0f} {turn.z:.0f}  move {moved.x:.2f} {moved.y:.2f} {moved.z:.2f}  " +
+        "key {"here (" + ease + ")" if here >= 0 else "none"}", panel + 30, timeline_top + 86, 13)
+    ap.text("drag: turn (Shift z, Alt move)   K key pose   Del delete   C easing   [ ] length   L loop",
+        panel + 12, 12, 13, ap.Color(230, 230, 230, 210))
+    ap.text("O ghosts   P physics   B bones   N new   U copy   R mirror   Ctrl+Z undo   Ctrl+S save",
+        panel + 12, 30, 13, ap.Color(230, 230, 230, 210))
+    if ap.time() - message_time < 4 do
+        ap.text(message, panel + 12, 50, 14, ap.Color(140, 255, 170))
+    end
+end
+ap.close()

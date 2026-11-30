@@ -1,11 +1,12 @@
 [package]
 name = "aperture"
 author = "polymorphia"
-version = "2.5"
-description = "2D and 3D games in Flywheel: window, input, sprites, text, meshes, glTF models with animation, PBR materials, shadows, instancing, collision worlds with walking bodies, sound in space and streamed Ogg music, fixed-step ticks, input history with motion inputs, frame data, hitstop, shake, debug drawing"
+version = "2.7"
+description = "2D and 3D games in Flywheel: window, input, sprites, text, meshes, glTF models with animation, PBR materials, shadows, instancing, a sky with day and night, post-processing (sun rays, volumetric light, bloom, ambient occlusion, depth of field), passes for custom post-processing (captured light, depth, normals, and object marks), animation in code (rigs, clips, blend spaces, layers, IK, hair and cloth physics), collision worlds with walking bodies, pathfinding (navigation grids over collision worlds, A* paths smoothed to corners, costs, followers), sound in space and streamed Ogg music, fixed-step ticks, input history with motion inputs, frame data, hitstop, shake, debug drawing"
 main = "aperture.fw"
 license = "MIT"
 exclude = ["tests/*", "tools/*", "examples/*", ".gitignore", "shots/*"]
+icon = "icon.png"
 
 [scripts]
 test = "flywheel --test tests/"

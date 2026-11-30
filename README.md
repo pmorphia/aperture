@@ -2,12 +2,16 @@
 
 2D and 3D games in [Flywheel](https://github.com/pmorphia/flywheel): a window, input, shapes,
 sprites, text, cameras, meshes and glTF models with skeletal animation, physically based
-materials, shadows, instancing, render targets, shaders, collision worlds with walking
-bodies, sound placed in space and streamed music, and what
+materials, shadows, instancing, render targets, shaders, a sky with a day and night and
+post-processing (sun rays, volumetric light, bloom, ambient occlusion, depth of field) and
+passes for writing your own (the separate Vernier package is built on them),
+animation in code (rigs, clips, blend spaces, layers, IK, hair and cloth physics, and a
+built-in animation editor), collision worlds with walking
+bodies and pathfinding, sound placed in space and streamed music, and what
 fighting games and other frame-exact games need: fixed-step ticks, input history with motion
 inputs, frame data, hitstop, camera shake, and debug drawing. Drawn with OpenGL through SDL3.
 
-Aperture is currently in its **beta** phase: version **2.5 (beta-5)**.
+Aperture is currently in its **beta** phase: version **2.7 (beta-7)**.
 
 ```flywheel
 import aperture as ap
@@ -359,7 +363,168 @@ end
 
 `begin_shadows(center, radius)` ... `end_shadows()` draws the shadow map by hand, before
 `begin_3d`. Shadows fall within `radius` of the center: smaller is sharper. Lines and
-billboards cast no shadows, and cut-out materials leave holes in them.
+billboards cast no shadows, and cut-out materials leave holes in them. `shadow_softness(texels)`
+widens the soft edge of shadows.
+
+### Sky and effects
+
+A `Sky` draws a sky behind the 3D scene (gradient, sun disc and glow, moon, stars, clouds
+that drift) and lights the world from it. `time(hours)` sets everything for an hour of the day,
+including the sun's direction and color and the ambient light; every field can also be set by
+hand. An `Effects` turns 3D into high dynamic range light finished by post-processing; every
+field changes live and 0 switches an effect off. Together they give the look of a shader pack
+for a block game:
+
+```flywheel
+var sky = ap.Sky()
+sky.time(7.5)                               # early morning
+sky.clouds = 0.5
+ap.use_sky(sky)
+
+var fx = ap.Effects.preset("vibrant")       # realistic, vibrant, cinematic, dreamy, noir, retro
+fx.sunrays = 0.9
+fx.volumetric = 0.8
+ap.use_effects(fx)
+
+leaves.sway(0.08)                           # a Material that moves in the wind
+lake.water(true, 1, 2)                      # a Material that ripples and reflects the sky
+
+while ap.frame() do
+    sky.time(sky.hours + ap.delta() * 0.05)   # the day passing
+    ap.scene_3d(camera, scene, 40)
+end
+```
+
+| | |
+|---|---|
+| `Sky()`, `use_sky(sky)`, `no_sky()` | `zenith`, `horizon`, `ground`, `glow`; `toward_sun`, `sun_color`, `sun_brightness`, `sun_size`; `moon_*`; `clouds` (cover), `cloud_opacity`, `cloud_scale`, `cloud_speed`, `cloud_softness`, `cloud_detail`, `cloud_color`; `stars`; `light` (how much the sky lights the world); `path_heading`, `path_tilt` (the sun's path); `lights_world`; `color_at(direction)` |
+| `Effects()`, `Effects.preset(name)`, `use_effects(fx)`, `no_effects()` | post-processing for everything between `begin_3d` and `end_3d`; the HUD after it is untouched |
+| `exposure`, `auto_exposure`, `adaptation`, `tonemap` | brightness, eye adaptation, and the tone curve (`TONEMAP_ACES`, `FILMIC`, `AGX`, `REINHARD`, `NONE`) |
+| `contrast`, `saturation`, `vibrance`, `warmth`, `shadow_tint`, `highlight_tint`, `split` | color grading |
+| `bloom`, `bloom_threshold`, `bloom_spread` | glow around bright light |
+| `sunrays`, `sunray_length`, `sunray_decay` | rays streaming from the sun past trees and walls |
+| `volumetric`, `fog_density`, `fog_falloff`, `fog_base`, `scatter`, `volumetric_far`, `volumetric_steps` | light shafts in the air, shadowed by the shadow map |
+| `ao`, `ao_radius` | ambient occlusion in corners and creases |
+| `haze`, `haze_falloff`, `haze_base`, `haze_color` | distance fading into the sky, thicker low down |
+| `depth_of_field`, `focus`, `focus_range` | blur away from the focus (0 focuses on the middle of the view) |
+| `vignette`, `grain`, `aberration`, `sharpen`, `smooth_edges` | the lens |
+| `Material.sway(amount, speed, anchored)`, `Material.water(on, waves, size, speed)` | leaves and grass in the wind; water with waves, reflections of the sky, and a sun glint |
+
+### Passes
+
+For post-processing of your own (and for packages such as Vernier, which is made of them), 3D
+drawing can be **captured**: with `capture(true)`, everything between `begin_3d` and `end_3d`
+goes into a picture of the light (linear, brighter than white where it is), a depth texture,
+and what each pixel's surface is: its **mark**, normal, roughness, and metalness. `end_3d`
+leaves them there, and **passes** (full-screen fragment shaders) read them, write into
+**buffers**, and finally onto the screen:
+
+```flywheel
+ap.capture(true)
+var outline = ap.Pass("uniform vec3 u_ink; vec4 pass(vec2 uv) { " +
+    "vec3 c = texture(u_scene, uv).rgb; c = pow(c / (c + 1.0), vec3(1.0 / 2.2)); " +
+    "bool edge = mark_at(uv) != mark_at(uv + vec2(u_texel.x, 0.0)); " +
+    "return vec4(edge ? u_ink : c, 1.0); }")
+outline.set_vec3("u_ink", ap.Vec3(1, 0.8, 0))
+
+while ap.frame() do
+    ap.begin_3d(camera)
+    draw_world()
+    ap.mark(1)                    # the hero gets an outline
+    hero.draw()
+    ap.mark(0)
+    ap.end_3d()
+    outline.run()                 # onto the window
+end
+```
+
+A pass defines `vec4 pass(vec2 uv)` in GLSL (330). It is given:
+
+| | |
+|---|---|
+| `u_scene`, `u_depth`, `u_info`, `u_shadow_map` | the captured light, depth, surface info, and the sun's shadow map |
+| `u_input0` to `u_input7` | what `input(slot, buffer)`, `input_texture(slot, texture)`, or `input_scene(slot)` gave it |
+| `u_resolution`, `u_texel`, `u_scene_size`, `u_scene_texel` | the size of what it writes, and of the scene |
+| `u_time`, `u_delta`, `u_frame` | time |
+| `u_viewproj`, `u_inverse`, `u_view`, `u_projection`, `u_previous_viewproj`, `u_eye`, `u_previous_eye`, `u_near`, `u_far` | the camera, this frame and the last |
+| `u_toward_sun`, `u_sun_light`, `u_ambient_light`, `u_fog_light`, `sky_at_direction(d, clouds, discs)` | the light |
+| `depth_at`, `sky_at`, `world_at`, `ray_at`, `linear_depth`, `view_depth`, `distance_at` | where things are |
+| `normal_at`, `mark_at`, `rough_at`, `metal_at`, `info_at` | what they are |
+| `project(world)`, `previous_uv(uv)`, `sunlit_at(world)` | where a point shows, where a pixel was last frame, whether the sun reaches a point |
+| `luma`, `ign`, `hash12`, `hash22`, `PI` | helpers |
+
+| | |
+|---|---|
+| `capture(on)`, `capturing()`, `scene_size()` | capturing 3D for passes (instead of drawing it, or Effects) |
+| `mark(n)`, `current_mark()` | what 3D drawing marks its surfaces with (0 to 255; 0 unmarked) |
+| `after_3d(callback)` | a function run after every `end_3d` while capturing (how Vernier runs) |
+| `Buffer(width, height, format, smooth, mipmaps)` | a picture for passes: `BUFFER_COLOR` (8 bits), `BUFFER_HDR` (half floats), `BUFFER_FLOAT`; `resize`, `clear`, `update_mipmaps`, `pixel(x, y)` (read back, for tests and tiny results), `width()`, `height()` |
+| `Pass(source)` | `set(name, x)`, `set_int`, `set_bool`, `set_vec2`, `set_vec3`, `set_vec4`, `set_color` (linear or not), `set_matrix`, `set_array(name, components, values)`; `input`, `input_texture`, `input_scene`, `input_none`; `run(into, blend)` into a buffer, or onto the window or canvas with `into` null; `blend` is `BLEND_REPLACE`, `BLEND_ADD`, `BLEND_ALPHA`, or `BLEND_MULTIPLY` |
+
+Passes run outside 3D drawing, and a pass cannot read the buffer it writes: use two in turn.
+Buffers keep their contents between frames, so a pass can read last frame's result.
+
+## Animation
+
+Characters can be built, animated, and given secondary motion entirely in code, with no
+modelling program. A `Rig` is a skeleton of bones with parts (meshes or models) drawn on
+them. `humanoid()` builds a ready-made person, and `humanoid_moves()` gives it idle, walk,
+run, jump, fall, land, wave, attack, and dance clips. `Rig.from_model(model)` makes a rig
+from a glTF model's nodes instead, so the same tools pose imported characters
+(`rig.drive(model)` before `draw_model`).
+
+```flywheel
+var hero = ap.humanoid(1.8)
+var moves = ap.humanoid_moves()
+var cape = ap.Cloth(10, 14, 0.5, 0.9)
+hero.cape(cape, "chest", ap.Vec3(0.18, 0.18, -0.12), ap.Vec3(-0.18, 0.18, -0.12))
+hero.bone("tail_1", "head", ap.Vec3(0, 0.2, -0.12))      # a ponytail
+hero.bone("tail_2", "tail_1", ap.Vec3(0, -0.1, 0))
+hero.dangle(["tail_1", "tail_2"], 0.15)
+
+var anim = ap.Animator(hero)
+anim.add("idle", moves["idle"])
+anim.blend_space("move", "speed", [moves["walk"], moves["run"]], [1.4, 4.0])
+anim.add("jump", moves["jump"])
+anim.layer("arms", "chest")                  # the upper body, over whatever the legs do
+anim.smoothing = 0.05
+
+while ap.frame() do
+    anim.set("speed", velocity.length())
+    anim.play("move" if velocity.length() > 0.1 else "idle", 0.25)
+    if ap.key_pressed(ap.KEY_E) do
+        anim.play_layer("arms", moves["wave"])
+    end
+    anim.update()
+    hero.place(position, heading)
+    hero.look_at(["neck", "head"], target, 0.8)            # procedural touches after
+    hero.reach("thigh_l", "shin_l", "foot_l", step_l, knee_hint)
+    hero.simulate()                                        # hair and cape
+    ap.scene_3d(camera, function() hero.draw() end, 20)
+end
+```
+
+| | |
+|---|---|
+| `Rig()`, `bone(name, parent, offset, rotation)`, `part(bone, mesh, material, offset, rotation, size)`, `attach(bone, model, ...)`, `remove_parts`, `collider(bone, radius, start, finish)` | build a skeleton and dress it; colliders keep cloth and hair off the body |
+| `capsule(radius, height)`, `limb(length, top, bottom)` | rounded meshes for bodies and tapered limbs |
+| `place(position, heading, size)`, `draw()`, `draw_bones()`, `matrix(bone)`, `position(bone, local)`, `direction(bone, axis)` | where it stands, and where its bones are in the world (to attach swords and effects) |
+| `turn(bone, degrees, weight)`, `shift(bone, offset)` | adjust the pose by hand |
+| `look_at(chain, target, weight)`, `aim(bone, target)` | heads and eyes that follow, spread over a chain |
+| `reach(upper, lower, last, target, pole)`, `chain_reach(chain, target)` | two-bone IK (feet on stairs, a hand on a door) and longer chains (FABRIK) |
+| `dangle(chain, stiffness, damping, gravity)` | hair, tails, ears, and scarves that lag, swing, and settle; `rig.wind` blows them |
+| `cape(cloth, bone, left, right)`, `simulate(dt)` | cloth hung from a bone; `simulate` moves dangles and capes |
+| `Cloth(columns, rows, width, height)` | a cloth on its own (flags, banners, curtains): `place`, `pin`, `pin_top`, `pin_column`, `wind`, `turbulence`, `stretch`, `bend`, `drag`, `sphere`/`capsule`/`floor` colliders, `drape_over(world)`, `update`, `draw(material)` |
+| `Clip(name, length, loop)`, `key(bone, time, degrees, ease)`, `move`, `grow`, `pose(time, turns, moves)`, `event(time, name)` | keyframed clips on smooth curves, with easing per key (`EASE_SMOOTH`, `LINEAR`, `STEP`, `IN`, `OUT`, `IN_OUT`, `BACK`, `ELASTIC`, `BOUNCE`) |
+| `mirrored()`, `copy()`, `Clip.from_model(model, animation, rig)` | the left and right swapped; a model's own animation as a clip |
+| `save_clips(path, clips)`, `load_clips(path)` | clips as TOML; loaded files reload in place while the game runs when they change |
+| `Animator(rig)`: `add`, `blend_space(name, parameter, clips, at)`, `set`, `play(name, fade)`, `state`, `progress`, `finished` | a state machine with crossfades; blend spaces keep their clips in step |
+| `layer(name, bone, additive)`, `play_layer`, `stop_layer`, `on(event, callback)`, `events()`, `smoothing`, `speed` | layers for part of the body; events such as footsteps |
+| `Spring(value, frequency, damping)`, `Spring3`, `ease(kind, t)`, `euler`, `euler_of` | smooth followers for leaning, bobbing, and cameras |
+
+`examples/beta-6-animator.fw` is an animation editor built on these: pick a bone and drag to
+turn it, key poses on a timeline, change easing, see the keys around as ghosts, mirror clips,
+undo, and save to a TOML file a game loads with `load_clips` (and reloads as you save).
 
 ## Collision
 
@@ -414,6 +579,35 @@ and crowds cannot walk through each other.
 Boxes and triangles need no window, so a game server can build the same `World` as the
 players. Meshes and models are read back from the graphics card when added; a skinned model
 collides in its bind pose. Worlds are freed when no longer referenced, or by `free()`.
+
+### Pathfinding
+
+A `NavGrid` maps where a walker fits in a World, and finds paths through it: around walls,
+up stairs and ramps, onto platforms, under and over bridges. Building one takes a few tens of
+milliseconds for a large level; a path takes well under a millisecond.
+
+```flywheel
+var nav = ap.NavGrid(level, ap.Vec3(-30, -1, -30), ap.Vec3(30, 10, 30))   # the level's box
+var follow = ap.PathFollower(nav)
+
+while ap.frame() do
+    var way = follow.direction(enemy.position, player.position)   # re-plans as the player moves
+    enemy.velocity = ap.Vec3(way.x * 3.5, enemy.velocity.y, way.z * 3.5)
+    enemy.update(level)
+end
+```
+
+| | |
+|---|---|
+| `NavGrid(world, low, high, cell = 0.5, radius = 0.4, height = 1.8, step = 0.35, slope = 45)` | cells `cell` square over the box; a walker is a capsule `radius` wide and `height` tall that steps up `step` and stands on slopes up to `slope` degrees. Every floor in a cell counts, so stacked floors work |
+| `find(from, to, smooth = true, partial = true)` | a `Path`: `points` from start to goal, `found()` whether it gets there, `length()`, `draw(color)`. Smooth paths turn only at corners. With `partial`, an unreachable goal gives the way to the nearest point that can be reached |
+| `walkable(point)`, `nearest(point, within)` | whether a walker can stand there; the nearest place to stand |
+| `cost(low, high, cost)`, `block(low, high)` | make floors in a box costlier (paths go around mud and fire unless the way around is longer) or cheaper (roads), or close them (a locked door) |
+| `rebuild()`, `count()` | build it again after the World changes (`enable` a door's group off, then `rebuild`); how many places it holds |
+| `draw(color, links)`, `draw_debug` | crosses on every place to stand (red blocked, orange costly), or the links between them |
+| `PathFollower(nav)`: `direction(position, goal, dt)`, `arrived(position)`, `reset()`, `draw()` | walks toward a goal that moves: a flat direction to head (zero once there), a new path every `repath` seconds or when the goal moves more than `moved` units; `reach` and `arrive` say how close counts |
+
+Navigation needs no window, so a game server can find paths too.
 
 ## Sound
 
@@ -546,6 +740,17 @@ flywheel examples/showroom.fw     # shadows, materials, a forest of instances; a
 flywheel examples/skyhop.fw       # a 3D platformer: islands, moving platforms, crystals to find
 flywheel --hot examples/fighter.fw   # a fighting-game training stage: ticks, motions, frame data
 flywheel examples/crypt.fw        # walking a 3D room with stairs and slopes; a sound to turn toward
+flywheel examples/beta-6-shaders.fw     # a block world with sky, sun rays, light shafts, water, swaying trees
+flywheel examples/beta-6-animation.fw   # a character made in code: blended moves, IK, a flowing cape, hair
+flywheel examples/beta-6-animator.fw    # an animation editor: pose, key, ease, mirror, and save clips
+```
+
+The Vernier package (`pulley add polymorphia.vernier`) has its own examples of what passes can do:
+`beta-7-vernier-world.fw` (a block world through every look), `beta-7-vernier-gallery.fw`
+(focus and styles on one object at a time), and `beta-7-vernier-shooter.fw` (a pixelated
+first-person shooter).
+
+```sh
 ```
 
 `flywheel --new --game NAME` (or `pulley new NAME --game`) starts a project with Aperture as a

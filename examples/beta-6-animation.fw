@@ -1,0 +1,404 @@
+# A courtyard to run around in as a character made entirely in code: no modelling program, no
+# imported files. It shows the animation tools of beta-6 working together:
+#
+#   - humanoid() and humanoid_moves(): a ready-made character and its animations
+#   - an Animator: idle, walk, and run blended by speed with their steps kept in time, smooth
+#     crossfades into jumping, falling, and landing, and an upper-body layer for waving and
+#     punching over whatever the legs do
+#   - procedural touches on top: the head turns to watch the glowing orb, the body leans into
+#     turns and accelerates on a spring, and the feet find the steps of the stairs (two-bone IK)
+#   - secondary motion: a cloth cape that flows behind and stays off the legs, a ponytail that
+#     swings, and banners blowing in the wind
+#   - the beta-6 sky and effects: golden hour, sun rays, volumetric light, bloom
+#
+# WASD or the left stick moves (Shift runs), Space jumps, J or a left click punches, E waves,
+# the mouse (with the right button held) or the arrow keys turn the camera, the wheel zooms.
+# T slows time to a quarter, N moves on the time of day, B shows the bones, P switches the
+# physics off and on, I the foot and look IK, and F the effects.
+#
+#     flywheel examples/beta-6-animation.fw
+#     flywheel examples/beta-6-animation.fw -- autopilot     # walks itself around, for demos
+import "../aperture.fw" as ap
+import math
+import os
+
+ap.open("Aperture beta-6: animation", 1280, 720, ap.RESIZABLE)
+ap.shadows(true, 2048, 0.8)
+ap.shadow_softness(2)
+var autopilot = os.args().contains("autopilot")
+
+# --- The look --------------------------------------------------------------------------------
+var sky = ap.Sky()
+var hours = [17.6, 12.5, 19.0, 23.0]
+var hour = 0
+sky.time(hours[hour])
+ap.use_sky(sky)
+var fx = ap.Effects.preset("realistic")
+fx.sunrays = 0.55
+fx.volumetric = 0.6
+fx.bloom = 0.35
+fx.haze = 0.008
+ap.use_effects(fx)
+
+# --- The courtyard ---------------------------------------------------------------------------
+var level = ap.World()
+var cube = ap.cube()
+var stone = ap.Material(ap.Color(176, 164, 146), 0, 0.85)
+var dark_stone = ap.Material(ap.Color(120, 112, 104), 0, 0.9)
+var wood = ap.Material(ap.Color(128, 88, 56), 0, 0.7)
+var grass = ap.Material(ap.Color(98, 132, 72), 0, 0.95)
+ap.Vec3[] lows = []
+ap.Vec3[] highs = []
+ap.Material[] looks = []
+function block(ap.Vec3 low, ap.Vec3 high, ap.Material look)
+    lows.push(low)
+    highs.push(high)
+    looks.push(look)
+    level.add_box(low, high)
+end
+block(ap.Vec3(-30, -1, -30), ap.Vec3(30, 0, 30), grass)
+block(ap.Vec3(-9, 0, -9), ap.Vec3(9, 0.06, 9), dark_stone)            # the paving
+for i in 0..<8 do                                                     # stairs to a terrace
+    var step = double(i)
+    block(ap.Vec3(-3, 0, -5 - step * 0.45), ap.Vec3(3, 0.18 * (step + 1), -5.45 - step * 0.45), stone)
+end
+block(ap.Vec3(-9, 0, -14), ap.Vec3(9, 1.44, -8.6), stone)              # the terrace
+block(ap.Vec3(-9, 1.44, -14), ap.Vec3(-8.4, 3.2, -8.6), stone)          # its low walls
+block(ap.Vec3(8.4, 1.44, -14), ap.Vec3(9, 3.2, -8.6), stone)
+for x in [-6.0, -2.0, 2.0, 6.0] do                                    # pillars
+    block(ap.Vec3(x - 0.35, 0, 5.65), ap.Vec3(x + 0.35, 4.5, 6.35), stone)
+end
+block(ap.Vec3(-6.4, 4.5, 5.6), ap.Vec3(6.4, 5.1, 6.4), stone)           # the lintel they hold
+for c in [ap.Vec3(5.5, 0, -1.5), ap.Vec3(6.4, 0, -0.8), ap.Vec3(5.9, 0.8, -1.2)] do   # crates
+    block(c, c + ap.Vec3(0.8, 0.8, 0.8), wood)
+end
+var orb_material = ap.Material(ap.Color(30, 30, 40), 0, 0.3)
+orb_material.glow(ap.Color(120, 200, 255), 8)
+var orb_mesh = ap.sphere(0.18, 16, 24)
+var torch_material = ap.Material(ap.Color(40, 30, 20), 0, 0.5)
+torch_material.glow(ap.Color(255, 150, 60), 10)
+
+# Banners hanging from the lintel, blowing in the wind.
+var banner_red = ap.Material(ap.Color(150, 26, 34), 0, 0.85)
+var banner_blue = ap.Material(ap.Color(28, 60, 140), 0, 0.85)
+ap.Cloth[] banners = []
+for i, x in [-4.0, 0.0, 4.0] do
+    var banner = ap.Cloth(8, 12, 1.1, 2.4)
+    banner.place(ap.Mat4.translation(ap.Vec3(x, 4.45, 6.45)))
+    banner.pin_top()
+    banner.wind = ap.Vec3(0.4, 0, 2.2)
+    banner.turbulence = 0.8
+    banner.material = banner_red if i % 2 == 0 else banner_blue
+    banner.drape_over(level)
+    banners.push(banner)
+end
+
+# --- The hero ----------------------------------------------------------------------------------
+var hero = ap.humanoid(1.8, ap.Color(236, 190, 156), ap.Color(70, 84, 120), ap.Color(60, 52, 48),
+    ap.Color(96, 62, 42), ap.Color(150, 84, 40))
+# A ponytail: four bones off the back of the head that dangle and swing.
+var hair = ap.Material(ap.Color(150, 84, 40), 0, 0.7)
+hero.bone("tail_1", "head", ap.Vec3(0, 0.22, -0.12), ap.Vec3(55, 0, 0))
+hero.bone("tail_2", "tail_1", ap.Vec3(0, -0.09, 0))
+hero.bone("tail_3", "tail_2", ap.Vec3(0, -0.09, 0))
+hero.bone("tail_4", "tail_3", ap.Vec3(0, -0.08, 0))
+hero.find("tail_4").tip = ap.Vec3(0, -0.07, 0)
+hero.part("tail_1", ap.limb(0.1, 0.045, 0.04), hair)
+hero.part("tail_2", ap.limb(0.1, 0.04, 0.035), hair)
+hero.part("tail_3", ap.limb(0.09, 0.035, 0.028), hair)
+hero.part("tail_4", ap.limb(0.08, 0.028, 0.012), hair)
+hero.dangle(["tail_1", "tail_2", "tail_3", "tail_4"], 0.06, 0.05, 9.8)
+# A cape from the shoulders, kept off the body by the humanoid's colliders.
+var cape = ap.Cloth(9, 13, 0.5, 1.0)
+cape.material = ap.Material(ap.Color(140, 24, 30), 0, 0.8)
+cape.drag = 0.35
+cape.bend = 0.25
+cape.thickness = 0.03
+hero.cape(cape, "chest", ap.Vec3(0.17, 0.24, -0.1), ap.Vec3(-0.17, 0.24, -0.1))
+
+var moves = ap.humanoid_moves()
+var anim = ap.Animator(hero)
+anim.smoothing = 0.04
+anim.blend_space("move", "speed", [moves["idle"], moves["walk"], moves["run"]], [0.0, 1.4, 4.2])
+anim.add("jump", moves["jump"])
+anim.add("fall", moves["fall"])
+anim.add("land", moves["land"])
+anim.layer("upper", "spine")
+anim.play("move", 0)
+var footsteps = 0
+anim.on("step_l", function()
+    footsteps += 1
+end)
+anim.on("step_r", function()
+    footsteps += 1
+end)
+
+var body = ap.Body(ap.Vec3(0, 0, 3))
+var heading = 180.0
+var turn_rate = ap.Spring(0, 2.5, 0.8)
+var lean = ap.Spring(0, 3, 0.7)
+var speed_spring = ap.Spring(0, 2.2, 1)
+var drop = ap.Spring(0, 8, 1)
+var foot_left = ap.Spring(0, 10, 1)
+var foot_right = ap.Spring(0, 10, 1)
+var was_grounded = true
+var air_time = 0.0
+
+# --- The camera --------------------------------------------------------------------------------
+var yaw = 200.0
+var pitch = 16.0
+var distance = 5.5
+var follow = ap.Spring3(body.position + ap.Vec3(0, 1.3, 0), 3, 1)
+
+var slow = false
+var show_bones = false
+var physics = true
+var ik = true
+var effects_on = true
+var orb_angle = 0.0
+
+function ground_below(ap.Vec3 point) returns double?
+    var hit = level.raycast(ap.Ray(point + ap.Vec3(0, 0.6, 0), ap.Vec3(0, -1, 0)), 1.4)
+    if hit.found do
+        return hit.point.y
+    end
+    return null
+end
+
+while ap.frame() do
+    if ap.key_pressed(ap.KEY_ESCAPE) do
+        ap.quit()
+    end
+    if ap.key_pressed(ap.KEY_T) do
+        slow = not slow
+    end
+    if ap.key_pressed(ap.KEY_B) do
+        show_bones = not show_bones
+    end
+    if ap.key_pressed(ap.KEY_P) do
+        physics = not physics
+    end
+    if ap.key_pressed(ap.KEY_I) do
+        ik = not ik
+    end
+    if ap.key_pressed(ap.KEY_F) do
+        effects_on = not effects_on
+        ap.use_effects(fx if effects_on else null)
+    end
+    if ap.key_pressed(ap.KEY_N) do
+        hour = (hour + 1) % hours.length
+    end
+    sky.time(ap.lerp(sky.hours, hours[hour], math.min(ap.delta() * 2, 1.0)))
+    var dt = ap.delta() * (0.25 if slow else 1.0)
+
+    # The camera turns with the mouse (right button) or the arrow keys.
+    if ap.mouse_down(ap.MOUSE_RIGHT) do
+        yaw -= ap.mouse_delta().x * 0.3
+        pitch = math.clamp(pitch + ap.mouse_delta().y * 0.2, -10.0, 70.0)
+    end
+    if ap.key_down(ap.KEY_LEFT) do
+        yaw += 90 * ap.delta()
+    end
+    if ap.key_down(ap.KEY_RIGHT) do
+        yaw -= 90 * ap.delta()
+    end
+    if ap.key_down(ap.KEY_UP) do
+        pitch = math.min(pitch + 50 * ap.delta(), 70.0)
+    end
+    if ap.key_down(ap.KEY_DOWN) do
+        pitch = math.max(pitch - 50 * ap.delta(), -10.0)
+    end
+    distance = math.clamp(distance - ap.wheel().y * 0.4, 2.5, 12.0)
+
+    # Movement relative to the camera.
+    var input = ap.Vec2(0, 0)
+    if ap.key_down(ap.KEY_W) do
+        input.y -= 1
+    end
+    if ap.key_down(ap.KEY_S) do
+        input.y += 1
+    end
+    if ap.key_down(ap.KEY_A) do
+        input.x -= 1
+    end
+    if ap.key_down(ap.KEY_D) do
+        input.x += 1
+    end
+    var stick = ap.pad_stick()
+    if stick.length() > 0.2 do
+        input = stick
+    end
+    var running = ap.key_down(ap.KEY_LEFT_SHIFT) or ap.pad_down(ap.PAD_RIGHT_SHOULDER)
+    var y = yaw * math.PI / 180
+    var forward = ap.Vec3(-math.sin(y), 0, -math.cos(y))
+    var right = ap.Vec3(math.cos(y), 0, -math.sin(y))
+    var wish = right * input.x - forward * input.y
+    if autopilot do
+        # A loop around the courtyard, running some of the way, the camera drifting around.
+        var a = ap.time() * 0.22
+        var waypoint = ap.Vec3(math.cos(a) * 4.5, 0, math.sin(a) * 3.2 + 0.5)
+        wish = waypoint - body.position
+        wish = ap.Vec3(wish.x, 0, wish.z).limited(1)
+        running = math.sin(ap.time() * 0.3) > 0.4
+        yaw = 200 + math.sin(ap.time() * 0.1) * 40
+    end
+    var amount = math.min(wish.length(), 1.0)
+    var top_speed = 4.2 if running else 1.6
+    var want_speed = amount * top_speed
+    var speed = speed_spring.update(want_speed, dt)
+
+    # Face the way of movement, turning smoothly; lean into the turn.
+    var turning = 0.0
+    if amount > 0.1 do
+        var want = math.atan2(wish.x, wish.z) * 180 / math.PI
+        var gap = (want - heading + 540) % 360 - 180
+        turning = gap
+    end
+    var rate = turn_rate.update(turning * 6, dt)
+    heading += rate * dt
+    var tilt = lean.update(math.clamp(-rate * speed * 0.012, -14.0, 14.0), dt)
+
+    var h = heading * math.PI / 180
+    var facing = ap.Vec3(math.sin(h), 0, math.cos(h))
+    body.velocity = ap.Vec3(facing.x * speed, body.velocity.y, facing.z * speed)
+    if (ap.key_pressed(ap.KEY_SPACE) or ap.pad_pressed(ap.PAD_SOUTH)) and body.grounded do
+        body.velocity.y = 6.2
+        anim.play("jump", 0.08, true)
+    end
+    if dt > 0 do
+        if not body.grounded or body.velocity.y > 0 do
+            body.velocity.y -= 18 * dt
+        end
+        body.move(level, body.velocity * dt)
+        if (body.grounded and body.velocity.y < 0) or (body.hit_ceiling and body.velocity.y > 0) do
+            body.velocity.y = 0
+        end
+    end
+
+    # What the legs do follows from the body.
+    if body.grounded do
+        if not was_grounded and air_time > 0.35 do
+            anim.play("land", 0.06, true)
+        else if anim.state() == "land" and anim.finished() do
+            anim.play("move", 0.3)
+        else if anim.state() != "land" and anim.state() != "move" do
+            anim.play("move", 0.2)
+        end
+        air_time = 0
+    else do
+        air_time += dt
+        if body.velocity.y < -1 and anim.state() != "fall" and air_time > 0.2 do
+            anim.play("fall", 0.35)
+        end
+    end
+    was_grounded = body.grounded
+    anim.set("speed", speed)
+    if ap.key_pressed(ap.KEY_J) or ap.mouse_pressed(ap.MOUSE_LEFT) or ap.pad_pressed(ap.PAD_WEST) do
+        anim.play_layer("upper", moves["attack"], 0.08)
+    end
+    if ap.key_pressed(ap.KEY_E) or ap.pad_pressed(ap.PAD_NORTH) do
+        if anim.layer_playing("upper") do
+            anim.stop_layer("upper", 0.4)
+        else do
+            anim.play_layer("upper", moves["wave"], 0.35)
+        end
+    end
+    if autopilot and ap.frame_count() % 400 == 200 do
+        anim.play_layer("upper", moves["attack"], 0.08)
+    end
+    anim.update(dt)
+
+    # Procedural touches over the animation.
+    hero.place(body.position, heading)
+    hero.turn("spine", ap.Vec3(math.min(speed, 4.2) * 1.5, 0, tilt * 0.4))
+    hero.turn("hips", ap.Vec3(0, 0, tilt * 0.6))
+    orb_angle += dt * 0.6
+    var orb = ap.Vec3(math.cos(orb_angle) * 4, 2.2 + math.sin(orb_angle * 2.3) * 0.6,
+        math.sin(orb_angle) * 4 - 1)
+    if ik do
+        # Feet on the ground: the animation steps on flat ground, so find how much higher or
+        # lower the ground is under each foot, lower the hips for the lower one, and bend each
+        # leg (two-bone IK) to put its foot that much up or down. Less of it while running.
+        var stand = (1 - math.clamp(speed / 6, 0.0, 0.7)) if body.grounded else 0.0
+        double[] offsets = [0, 0]
+        for i, side in ["_l", "_r"] do
+            var ankle = hero.position("foot" + side)
+            var ground = ground_below(ap.Vec3(ankle.x, body.position.y, ankle.z))
+            if ground != null do
+                offsets[i] = (ground - body.position.y) * stand
+            end
+        end
+        var left = foot_left.update(offsets[0], dt)
+        var right_offset = foot_right.update(offsets[1], dt)
+        var lowest = drop.update(math.min(math.min(left, right_offset), 0.0), dt)
+        hero.shift("hips", ap.Vec3(0, lowest, 0))
+        for i, side in ["_l", "_r"] do
+            var offset = left if i == 0 else right_offset
+            if math.abs(offset - lowest) > 0.002 do
+                var ankle = hero.position("foot" + side)
+                var knee = hero.position("shin" + side) + facing * 0.5
+                hero.reach("thigh" + side, "shin" + side, "foot" + side,
+                    ankle + ap.Vec3(0, offset - lowest, 0), knee)
+            end
+        end
+        # Watch the orb: the head most, the neck and chest a little.
+        var look = 1 - math.clamp(speed / 5, 0.0, 0.6)
+        hero.look_at(["chest", "neck", "head"], orb, look, ap.Vec3(0, 0, 1), 75)
+    end
+    if physics do
+        hero.simulate(dt)
+        for banner in banners do
+            banner.wind = ap.Vec3(0.4 + math.sin(ap.time() * 0.7) * 0.6, 0, 2.2)
+            banner.update(dt)
+        end
+    end
+
+    # The camera follows on a spring and keeps out of walls.
+    var target = follow.update(body.position + ap.Vec3(0, 1.3, 0), dt)
+    var view = ap.orbit(target, yaw, pitch, distance)
+    var clear = level.sweep(target, view.position, 0.25)
+    if clear < 1 do
+        view = ap.Camera3D(target + (view.position - target) * clear, target)
+    end
+
+    var night = sky.hours > 19.5 or sky.hours < 5.5
+    for i, x in [-6.0, 6.0] do
+        if night do
+            ap.light(i, ap.Vec3(x, 2.6, 5.3), ap.Color(255, 160, 80), 9)
+        else do
+            ap.light_off(i)
+        end
+    end
+    ap.light(2, orb, ap.Color(120, 200, 255), 4)
+
+    ap.clear(ap.Color(150, 180, 210))
+    ap.scene_3d(view, function()
+        for i, low in lows do
+            var high = highs[i]
+            ap.draw_material(cube, looks[i], (low + high) * 0.5, ap.Vec3(0, 0, 0), high - low)
+        end
+        for x in [-6.0, 6.0] do
+            ap.draw_material(cube, torch_material, ap.Vec3(x, 2.6, 5.55), ap.Vec3(0, 0, 0),
+                ap.Vec3(0.12, 0.3, 0.12))
+        end
+        for banner in banners do
+            banner.draw()
+        end
+        hero.draw()
+        if not ap.casting_shadows() do
+            ap.draw_material(orb_mesh, orb_material, orb)
+            if show_bones do
+                hero.draw_bones(ap.YELLOW)
+            end
+        end
+    end, 14)
+
+    ap.text("{int(ap.fps())} fps   {anim.state()}   speed {speed:.1f}   steps {footsteps}", 14, 12)
+    ap.text("WASD move, Shift run, Space jump, J punch, E wave, right drag turns the camera", 14, 34,
+        14, ap.Color(230, 230, 230, 200))
+    var flags = "T slow {"on" if slow else "off"}   B bones {"on" if show_bones else "off"}   " +
+        "P physics {"on" if physics else "off"}   I IK {"on" if ik else "off"}   " +
+        "F effects {"on" if effects_on else "off"}   N time {sky.hours:.1f} h"
+    ap.text(flags, 14, 54, 14, ap.Color(230, 230, 230, 200))
+end
+ap.close()

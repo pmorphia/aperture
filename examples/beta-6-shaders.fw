@@ -1,0 +1,432 @@
+# A world of blocks lit like a shader pack: a sky with drifting clouds and a sun that crosses
+# it, sun rays streaming past the trees, light shafts in the air, soft shadows, glowing
+# bloom, ambient occlusion in the corners, haze over the distance, leaves and grass swaying
+# in the wind, water that reflects the sky, and a flag snapping in the breeze. Every texture
+# is painted in code; every effect is a field of ap.Effects you can change while it runs.
+#
+# Fly with WASD and the mouse (hold the right button) or the arrow keys; Space and C rise and
+# sink, Shift goes faster. 1 to 7 choose a look (off, realistic, vibrant, cinematic, dreamy,
+# noir, retro); B, R, V, O, H, D, G switch bloom, sun rays, volumetric light, occlusion,
+# haze, depth of field, and grain; K switches the clouds; T stops and starts time, and [ and ]
+# move it back and forward an hour.
+#
+#     flywheel examples/beta-6-shaders.fw
+#     flywheel examples/beta-6-shaders.fw -- tour       # flies itself around, for demos
+import "../aperture.fw" as ap
+import math
+import os
+
+ap.open("Aperture beta-6: shaders", 1280, 720, ap.RESIZABLE)
+ap.shadows(true, 4096, 0.85)
+ap.shadow_softness(1.5)
+var arguments = os.args()
+var tour = arguments.contains("tour")
+
+# --- Noise for the land --------------------------------------------------------------------------
+# A repeatable random number from 0 to 1 for a grid point.
+function hash(int x, int y, int seed) returns double
+    var v = math.sin(double(x) * 12.9898 + double(y) * 78.233 + double(seed) * 37.719) * 43758.5453
+    return v - math.floor(v)
+end
+function noise(double x, double y, int seed) returns double
+    var ix = int(math.floor(x))
+    var iy = int(math.floor(y))
+    var fx = x - double(ix)
+    var fy = y - double(iy)
+    var sx = fx * fx * (3 - 2 * fx)
+    var sy = fy * fy * (3 - 2 * fy)
+    var a = ap.lerp(hash(ix, iy, seed), hash(ix + 1, iy, seed), sx)
+    var b = ap.lerp(hash(ix, iy + 1, seed), hash(ix + 1, iy + 1, seed), sx)
+    return ap.lerp(a, b, sy)
+end
+function fbm(double x, double y, int seed) returns double
+    var total = 0.0
+    var amplitude = 0.5
+    var frequency = 1.0
+    for octave in 0..<5 do
+        total += noise(x * frequency, y * frequency, seed + octave * 17) * amplitude
+        amplitude *= 0.5
+        frequency *= 2.0
+    end
+    return total
+end
+
+# --- Textures, painted pixel by pixel ----------------------------------------------------------------
+function speckle(int x, int y, int seed, ap.Color base, int spread) returns ap.Color
+    var n = int(hash(x, y, seed) * double(spread * 2)) - spread
+    return ap.Color(math.clamp(base.r + n, 0, 255), math.clamp(base.g + n, 0, 255),
+        math.clamp(base.b + n, 0, 255), 255)
+end
+function grass_top(int x, int y) returns ap.Color
+    return speckle(x, y, 1, ap.Color(104, 160, 66), 18)
+end
+function dirt(int x, int y) returns ap.Color
+    return speckle(x, y, 2, ap.Color(128, 92, 62), 16)
+end
+function grass_side(int x, int y) returns ap.Color
+    var fringe = 3 + int(hash(x, 0, 9) * 3)
+    return grass_top(x, y) if y < fringe else dirt(x, y)
+end
+# A three-tile atlas for grass blocks: top, side, bottom.
+var grass_atlas = ap.make_texture(48, 16, function(int x, int y) returns ap.Color
+    var tile = x // 16
+    var u = x % 16
+    return grass_top(u, y) if tile == 0 else grass_side(u, y) if tile == 1 else dirt(u, y)
+end)
+var dirt_tex = ap.make_texture(16, 16, dirt)
+var stone_tex = ap.make_texture(16, 16, function(int x, int y) returns ap.Color
+    var crack = hash(x // 4, y // 3, 5) > 0.82
+    return speckle(x, y, 3, ap.Color(118, 118, 122) if not crack else ap.Color(92, 92, 98), 14)
+end)
+var sand_tex = ap.make_texture(16, 16, function(int x, int y) returns ap.Color
+    return speckle(x, y, 4, ap.Color(222, 206, 152), 10)
+end)
+var log_tex = ap.make_texture(16, 16, function(int x, int y) returns ap.Color
+    var stripe = (x + int(hash(0, y // 4, 6) * 3)) % 4 == 0
+    return speckle(x, y, 7, ap.Color(86, 64, 42) if stripe else ap.Color(110, 82, 52), 10)
+end)
+var leaf_tex = ap.make_texture(16, 16, function(int x, int y) returns ap.Color
+    if hash(x, y, 8) > 0.8 do
+        return ap.Color(0, 0, 0, 0)                          # holes: light comes through
+    end
+    return speckle(x, y, 10, ap.Color(62, 128, 48), 22)
+end)
+var tuft_tex = ap.make_texture(16, 16, function(int x, int y) returns ap.Color
+    var blade = (x * 7 + 3) % 5 == 0 or (x * 3 + 1) % 7 == 0
+    var height = 6 + int(hash(x, 0, 11) * 9)
+    if blade and 16 - y < height do
+        return speckle(x, y, 12, ap.Color(96, 156, 58), 20)
+    end
+    return ap.Color(0, 0, 0, 0)
+end)
+var flower_tex = ap.make_texture(16, 16, function(int x, int y) returns ap.Color
+    var dx = x - 8
+    var dy = y - 5
+    if dx * dx + dy * dy <= 6 do
+        return ap.Color(240, 220, 80) if dx * dx + dy * dy <= 1 else ap.Color(230, 70, 90)
+    end
+    if x == 8 and y > 6 do
+        return ap.Color(70, 130, 50)
+    end
+    return ap.Color(0, 0, 0, 0)
+end)
+
+# --- Materials ---------------------------------------------------------------------------------------
+var grass_block = ap.Material(ap.WHITE, 0, 0.9, grass_atlas)
+var dirt_m = ap.Material(ap.WHITE, 0, 0.95, dirt_tex)
+var stone_m = ap.Material(ap.WHITE, 0, 0.8, stone_tex)
+var sand_m = ap.Material(ap.WHITE, 0, 0.9, sand_tex)
+var log_m = ap.Material(ap.WHITE, 0, 0.85, log_tex)
+var leaves = ap.Material(ap.WHITE, 0, 0.7, leaf_tex)
+leaves.cutoff(0.5)
+leaves.two_sided(true)
+leaves.sway(0.05, 1.3, false)
+var tufts = ap.Material(ap.WHITE, 0, 0.8, tuft_tex)
+tufts.cutoff(0.5)
+tufts.two_sided(true)
+tufts.sway(0.12, 1.8, true)
+var flowers = ap.Material(ap.WHITE, 0, 0.7, flower_tex)
+flowers.cutoff(0.5)
+flowers.two_sided(true)
+flowers.sway(0.1, 1.6, true)
+var water = ap.Material(ap.Color(26, 64, 84, 170), 0, 0.04)
+water.water(true, 1.2, 1.6, 1)
+water.transparent(true)
+var flag_cloth = ap.Material(ap.Color(200, 40, 50), 0, 0.85)
+var pole_m = ap.Material(ap.Color(200, 200, 205), 1, 0.35)
+
+# A cube whose faces show parts of the grass atlas.
+function grass_cube() returns ap.Mesh
+    var b = ap.MeshBuilder()
+    var face = function(ap.Vec3 origin, ap.Vec3 across, ap.Vec3 up, ap.Vec3 normal, double tile)
+        var u0 = tile / 3
+        var u1 = (tile + 1) / 3
+        var a = b.vertex(origin, normal, ap.Vec2(u0, 1))
+        var c = b.vertex(origin + across, normal, ap.Vec2(u1, 1))
+        var d = b.vertex(origin + across + up, normal, ap.Vec2(u1, 0))
+        var e = b.vertex(origin + up, normal, ap.Vec2(u0, 0))
+        b.quad(a, c, d, e)
+    end
+    var h = 0.5
+    face(ap.Vec3(-h, h, h), ap.Vec3(1, 0, 0), ap.Vec3(0, 0, -1), ap.Vec3(0, 1, 0), 0)     # top
+    face(ap.Vec3(-h, -h, -h), ap.Vec3(1, 0, 0), ap.Vec3(0, 0, 1), ap.Vec3(0, -1, 0), 2)   # bottom
+    face(ap.Vec3(-h, -h, h), ap.Vec3(1, 0, 0), ap.Vec3(0, 1, 0), ap.Vec3(0, 0, 1), 1)     # sides
+    face(ap.Vec3(h, -h, -h), ap.Vec3(-1, 0, 0), ap.Vec3(0, 1, 0), ap.Vec3(0, 0, -1), 1)
+    face(ap.Vec3(h, -h, h), ap.Vec3(0, 0, -1), ap.Vec3(0, 1, 0), ap.Vec3(1, 0, 0), 1)
+    face(ap.Vec3(-h, -h, -h), ap.Vec3(0, 0, 1), ap.Vec3(0, 1, 0), ap.Vec3(-1, 0, 0), 1)
+    return b.build()
+end
+# Two crossed squares standing on the ground, for grass and flowers.
+function cross() returns ap.Mesh
+    var b = ap.MeshBuilder()
+    for turn in [45.0, 135.0] do
+        var t = turn * math.PI / 180
+        var side = ap.Vec3(math.cos(t), 0, math.sin(t)) * 0.45
+        var normal = ap.Vec3(-math.sin(t), 0, math.cos(t))
+        var a = b.vertex(-side, normal, ap.Vec2(0, 1))
+        var c = b.vertex(side, normal, ap.Vec2(1, 1))
+        var d = b.vertex(side + ap.Vec3(0, 0.9, 0), normal, ap.Vec2(1, 0))
+        var e = b.vertex(-side + ap.Vec3(0, 0.9, 0), normal, ap.Vec2(0, 0))
+        b.quad(a, c, d, e)
+    end
+    return b.build()
+end
+var grass_mesh = grass_cube()
+var block = ap.cube()
+var cross_mesh = cross()
+
+# --- The land ------------------------------------------------------------------------------------------
+var size = 72
+var sea = 5
+int[] heights = []
+for z in 0..<size do
+    for x in 0..<size do
+        var n = fbm(double(x) * 0.035, double(z) * 0.035, 3)
+        var ridge = 1 - math.abs(fbm(double(x) * 0.02 + 40, double(z) * 0.02, 9) * 2 - 1)
+        heights.push(int(2 + n * 14 + ridge * ridge * 6))
+    end
+end
+function height_at(int x, int z) returns int
+    if x < 0 or z < 0 or x >= size or z >= size do
+        return 0
+    end
+    return heights[z * size + x]
+end
+var half = double(size) / 2
+function place(int x, double y, int z) returns ap.Vec3
+    return ap.Vec3(double(x) - half + 0.5, y, double(z) - half + 0.5)
+end
+ap.Mat4[] grass_blocks = []
+ap.Mat4[] dirt_blocks = []
+ap.Mat4[] stone_blocks = []
+ap.Mat4[] sand_blocks = []
+ap.Mat4[] logs = []
+ap.Mat4[] leaf_blocks = []
+ap.Mat4[] tuft_places = []
+ap.Mat4[] flower_places = []
+for z in 0..<size do
+    for x in 0..<size do
+        var top = height_at(x, z)
+        # Only blocks that can be seen: the top, and the sides down to the lowest neighbor.
+        var lowest = math.min(math.min(height_at(x - 1, z), height_at(x + 1, z)),
+            math.min(height_at(x, z - 1), height_at(x, z + 1)))
+        var y = top
+        while y > math.max(lowest - 1, 0) or y == top do
+            var at = ap.transform(place(x, double(y) - 0.5, z))
+            var beach = top <= sea + 1
+            if y == top do
+                if beach do
+                    sand_blocks.push(at)
+                else if top > 17 do
+                    stone_blocks.push(at)
+                else do
+                    grass_blocks.push(at)
+                end
+            else if y > top - 3 do
+                (sand_blocks if beach else dirt_blocks).push(at)
+            else do
+                stone_blocks.push(at)
+            end
+            y -= 1
+        end
+        if top > sea + 1 and top <= 17 do
+            var r = hash(x, z, 21)
+            if r > 0.985 and x > 2 and z > 2 and x < size - 3 and z < size - 3 do
+                # A tree: a trunk and a round crown of leaf blocks.
+                var trunk = 4 + int(hash(x, z, 22) * 3)
+                for k in 0..<trunk do
+                    logs.push(ap.transform(place(x, double(top + k) + 0.5, z)))
+                end
+                var crown = top + trunk
+                for dy in -2..1 do
+                    for dz in -2..2 do
+                        for dx in -2..2 do
+                            var d = dx * dx + dz * dz + dy * dy
+                            if d <= 5 and not (dx == 0 and dz == 0 and dy < 0) and hash(x + dx, z + dz, 23 + dy) > 0.12 do
+                                leaf_blocks.push(ap.transform(place(x + dx, double(crown + dy) + 0.5, z + dz)))
+                            end
+                        end
+                    end
+                end
+            else if r > 0.62 do
+                tuft_places.push(ap.transform(place(x, double(top), z), ap.Vec3(0, r * 360, 0),
+                    ap.Vec3(1, 0.7 + r * 0.4, 1)))
+            else if r > 0.58 do
+                flower_places.push(ap.transform(place(x, double(top), z), ap.Vec3(0, r * 720, 0)))
+            end
+        end
+    end
+end
+var sea_mesh = ap.plane(1200, 1200)                      # out to the horizon
+print("{grass_blocks.length + dirt_blocks.length + stone_blocks.length + sand_blocks.length + logs.length + leaf_blocks.length} blocks")
+
+# A flag on the highest hill.
+var peak_x = 0
+var peak_z = 0
+for z in 4..<size - 4 do
+    for x in 4..<size - 4 do
+        if height_at(x, z) > height_at(peak_x, peak_z) do
+            peak_x = x
+            peak_z = z
+        end
+    end
+end
+var pole_base = place(peak_x, double(height_at(peak_x, peak_z)), peak_z)
+var pole = ap.cylinder(0.06, 4, 8)
+var flag = ap.Cloth(14, 9, 2.2, 1.3)
+flag.place(ap.transform(pole_base + ap.Vec3(1.1, 3.9, 0)))
+flag.pin_column(0)
+flag.wind = ap.Vec3(7, 0, 2)
+flag.turbulence = 0.6
+flag.material = flag_cloth
+
+# --- The look ------------------------------------------------------------------------------------------
+var sky = ap.Sky()
+sky.time(8.5)
+for a in arguments do
+    if a != "tour" do
+        sky.time(double(a))                            # a starting hour, as in -- tour 18.5
+    end
+end
+sky.clouds = 0.5
+ap.use_sky(sky)
+string[] looks = ["off", "realistic", "vibrant", "cinematic", "dreamy", "noir", "retro"]
+var look = 2
+var fx = ap.Effects.preset(looks[look])
+ap.use_effects(fx)
+var time_runs = true
+
+# --- Flying ----------------------------------------------------------------------------------------------
+var eye = ap.Vec3(-14, 22, 30)
+var yaw = 35.0
+var pitch = -18.0
+
+while ap.frame() do
+    if ap.key_pressed(ap.KEY_ESCAPE) do
+        ap.quit()
+    end
+    for i in 0..<7 do
+        if ap.key_pressed(ap.KEY_1 + i) do
+            look = i
+            if i == 0 do
+                ap.no_effects()
+            else do
+                fx = ap.Effects.preset(looks[i])
+                ap.use_effects(fx)
+            end
+        end
+    end
+    # Switch effects of the current look on and off, back to its preset's amount.
+    if look > 0 do
+        var preset = ap.Effects.preset(looks[look])
+        if ap.key_pressed(ap.KEY_B) do
+            fx.bloom = 0.0 if fx.bloom > 0 else math.max(preset.bloom, 0.4)
+        end
+        if ap.key_pressed(ap.KEY_R) do
+            fx.sunrays = 0.0 if fx.sunrays > 0 else math.max(preset.sunrays, 0.5)
+        end
+        if ap.key_pressed(ap.KEY_V) do
+            fx.volumetric = 0.0 if fx.volumetric > 0 else math.max(preset.volumetric, 0.6)
+        end
+        if ap.key_pressed(ap.KEY_O) do
+            fx.ao = 0.0 if fx.ao > 0 else math.max(preset.ao, 0.8)
+        end
+        if ap.key_pressed(ap.KEY_H) do
+            fx.haze = 0.0 if fx.haze > 0 else math.max(preset.haze, 0.012)
+        end
+        if ap.key_pressed(ap.KEY_D) and not ap.key_down(ap.KEY_LEFT_SHIFT) do
+            fx.depth_of_field = 0.0 if fx.depth_of_field > 0 else 8.0
+        end
+        if ap.key_pressed(ap.KEY_G) do
+            fx.grain = 0.0 if fx.grain > 0 else 0.3
+        end
+    end
+    if ap.key_pressed(ap.KEY_K) do
+        sky.clouds = 0.0 if sky.clouds > 0 else 0.5
+    end
+    if ap.key_pressed(ap.KEY_T) do
+        time_runs = not time_runs
+    end
+    var hours = sky.hours
+    if ap.key_pressed(ap.KEY_LEFT_BRACKET) do
+        hours -= 1
+    end
+    if ap.key_pressed(ap.KEY_RIGHT_BRACKET) do
+        hours += 1
+    end
+    if time_runs do
+        hours += ap.delta() * 0.05                    # an hour every 20 seconds
+    end
+    sky.time(hours)
+
+    # Flying.
+    if ap.mouse_down(ap.MOUSE_RIGHT) do
+        yaw += ap.mouse_delta().x * 0.2
+        pitch = math.clamp(pitch - ap.mouse_delta().y * 0.2, -85.0, 85.0)
+    end
+    yaw += ((1.0 if ap.key_down(ap.KEY_RIGHT) else 0.0) - (1.0 if ap.key_down(ap.KEY_LEFT) else 0.0)) * 70 * ap.delta()
+    pitch = math.clamp(pitch + ((1.0 if ap.key_down(ap.KEY_UP) else 0.0) -
+        (1.0 if ap.key_down(ap.KEY_DOWN) else 0.0)) * 50 * ap.delta(), -85.0, 85.0)
+    var view = ap.look(eye, yaw, pitch)
+    var forward = view.forward()
+    var right = view.right()
+    var move = ap.Vec3(0, 0, 0)
+    if ap.key_down(ap.KEY_W) do
+        move = move + forward
+    end
+    if ap.key_down(ap.KEY_S) do
+        move = move - forward
+    end
+    if ap.key_down(ap.KEY_D) do
+        move = move + right
+    end
+    if ap.key_down(ap.KEY_A) do
+        move = move - right
+    end
+    if ap.key_down(ap.KEY_SPACE) do
+        move = move + ap.Vec3(0, 1, 0)
+    end
+    if ap.key_down(ap.KEY_C) do
+        move = move - ap.Vec3(0, 1, 0)
+    end
+    var fast = 24.0 if ap.key_down(ap.KEY_LEFT_SHIFT) else 8.0
+    eye = eye + move.limited(1) * (fast * ap.delta())
+    if tour do
+        var a = ap.time() * 0.05 + 0.6
+        eye = ap.Vec3(math.cos(a) * 34, 30 + math.sin(a * 1.7) * 3, math.sin(a) * 34)
+        yaw = -a * 180 / math.PI - 90 + 20
+        pitch = -24
+    end
+    var camera = ap.look(eye, yaw, pitch)
+    camera.far = 400
+
+    flag.update()
+    var focus = eye + camera.forward() * 22
+    ap.clear(ap.Color(150, 190, 230))
+    ap.scene_3d(ap.Camera3D(camera.position, focus, camera.up, camera.fov, camera.near, camera.far),
+        function()
+        ap.draw_many(grass_mesh, grass_blocks, grass_block)
+        ap.draw_many(block, dirt_blocks, dirt_m)
+        ap.draw_many(block, stone_blocks, stone_m)
+        ap.draw_many(block, sand_blocks, sand_m)
+        ap.draw_many(block, logs, log_m)
+        ap.draw_many(block, leaf_blocks, leaves)
+        ap.draw_many(cross_mesh, tuft_places, tufts)
+        ap.draw_many(cross_mesh, flower_places, flowers)
+        ap.draw_material(pole, pole_m, pole_base + ap.Vec3(0, 2, 0))
+        flag.draw()
+        if not ap.casting_shadows() do
+            ap.draw_material(sea_mesh, water, ap.Vec3(0, double(sea) - 0.1, 0))
+        end
+    end, 34)
+
+    ap.text("{int(ap.fps())} fps   look: {looks[look]} (1-7)   {sky.hours:.1f} h (T, [ ])", 14, 12)
+    if look > 0 do
+        var on = function(double amount) => "on" if amount > 0 else "off"
+        ap.text("B bloom {on(fx.bloom)}  R rays {on(fx.sunrays)}  V volumetric {on(fx.volumetric)}  " +
+            "O occlusion {on(fx.ao)}  H haze {on(fx.haze)}  D focus {on(fx.depth_of_field)}  " +
+            "G grain {on(fx.grain)}  K clouds {on(sky.clouds)}", 14, 34, 14, ap.Color(235, 235, 235, 210))
+    end
+    ap.text("fly: WASD, right mouse, Space/C, Shift", 14, 54, 14, ap.Color(235, 235, 235, 170))
+end
+ap.close()

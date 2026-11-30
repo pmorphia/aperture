@@ -99,6 +99,12 @@ void fw_foreign_fail(const char *message);
     F(void, Disable, (GLenum))                                                                     \
     F(void, DrawArrays, (GLenum, GLint, GLsizei))                                                  \
     F(void, DrawBuffer, (GLenum))                                                                  \
+    F(void, DrawBuffers, (GLsizei, const GLenum *))                                                \
+    F(void, ClearBufferfv, (GLenum, GLint, const GLfloat *))                                       \
+    F(void, ColorMaski, (GLuint, GLboolean, GLboolean, GLboolean, GLboolean))                      \
+    F(void, Disablei, (GLenum, GLuint))                                                            \
+    F(void, Uniform2fv, (GLint, GLsizei, const GLfloat *))                                         \
+    F(void, Uniform1fv, (GLint, GLsizei, const GLfloat *))                                         \
     F(void, DrawElements, (GLenum, GLsizei, GLenum, const void *))                                 \
     F(void, GetBufferSubData, (GLenum, ptrdiff_t, ptrdiff_t, void *))                              \
     F(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void *, GLsizei))               \
@@ -192,6 +198,8 @@ typedef struct {
 enum { MAP_BASE, MAP_NORMAL, MAP_METAL_ROUGH, MAP_EMISSIVE, MAP_OCCLUSION, MAP_COUNT };
 typedef struct {
     bool used, unlit, double_sided, blend;
+    float sway[3];  /* wind: how far, how fast, and 1 when anchored at the mesh's base */
+    float water[4]; /* 1 when water, then wave strength, size, and speed */
     float color[4], emissive[3];
     float metallic, roughness, normal_scale, occlusion_strength, alpha_cutoff;
     int maps[MAP_COUNT];
@@ -237,12 +245,21 @@ typedef struct {
     F(light_count) F(light_position) F(light_color) F(eye) F(shininess) F(specular) F(fog_color)  \
     F(fog_range) F(pbr) F(metallic) F(roughness) F(emissive) F(normal_map) F(normal_scale)        \
     F(has_normal_map) F(metal_rough) F(emissive_map) F(occlusion_map) F(occlusion_strength)       \
-    F(alpha_cutoff) F(shadow_map) F(shadows) F(shadow_strength) F(shadow_texel)
+    F(alpha_cutoff) F(shadow_map) F(shadows) F(shadow_strength) F(shadow_texel) F(time) F(hdr)  \
+    F(sway) F(water) F(shadow_soft) F(sun_strength) F(mark)
+/* The sky's uniforms, shared by the 3D shader (light and reflections from the sky), the sky
+   itself, and the effects that need its colors (haze). */
+#define AP_SKY_UNIFORMS(F)                                                                         \
+    F(sky) F(sky_zenith) F(sky_horizon) F(sky_ground) F(sky_sun_dir) F(sky_sun) F(sky_moon)       \
+    F(sky_glow) F(sky_clouds) F(sky_cloud_color) F(sky_stars) F(sky_ambient) F(sky_cloud_shape)
 #define AP_UNIFORM_ENUM(name) U_##name,
 enum { AP_UNIFORMS(AP_UNIFORM_ENUM) U_COUNT };
+#define AP_SKY_ENUM(name) S_##name,
+enum { AP_SKY_UNIFORMS(AP_SKY_ENUM) S_COUNT };
 typedef struct {
     GLuint id;
     GLint u[U_COUNT];
+    GLint sky[S_COUNT];
 } Program3;
 struct Model;
 
@@ -316,6 +333,8 @@ static struct {
     float light_color[AP_MAX_LIGHTS][3];
     bool light_on[AP_MAX_LIGHTS];
     float shininess, specular, fog_color[3], fog_start, fog_end;
+    float sun_strength, shadow_soft;
+    float clear_color[4]; /* the last clear(): the background effects tone with the scene */
     Vertex3 *batch3;
     int batch3_count;
     GLenum batch3_mode;
@@ -344,6 +363,7 @@ static struct {
     SDL_AudioDeviceID audio;
     float master_volume;
     float result[16]; /* values returned by ap_project, ap_screen_ray, and node transforms */
+    float mark;       /* the mark 3D drawing writes into the surface info (ap_mark) */
 } A;
 
 /* Counts windows opened, so handles from an earlier window are never freed in a later one. */
@@ -520,7 +540,8 @@ static const char *fragment2_default =
     "vec4 effect(vec4 color, sampler2D image, vec2 uv) { return texture(image, uv) * color; }\n";
 static const char *fragment2_main = "void main() { o_color = effect(v_color, u_texture, v_uv); }\n";
 /* One vertex shader for every 3D draw: plain, skinned (joint matrices in a float texture, four
-   texels a joint), and instanced (a model matrix and a color per instance). */
+   texels a joint), and instanced (a model matrix and a color per instance). Materials that
+   sway move their vertices in the wind. */
 static const char *vertex3_source =
     "#version 330 core\n"
     "layout(location = 0) in vec3 a_position;\n"
@@ -532,15 +553,37 @@ static const char *vertex3_source =
     "layout(location = 6) in vec4 a_weights;\n"
     "layout(location = 7) in mat4 a_instance;\n"
     "layout(location = 11) in vec4 a_instance_color;\n"
-    "uniform mat4 u_model;\nuniform mat4 u_stack;\nuniform mat4 u_viewproj;\n"
-    "uniform mat3 u_normal;\nuniform int u_instanced;\nuniform int u_skinned;\n"
-    "uniform sampler2D u_joints;\nuniform mat4 u_light_viewproj;\nuniform float u_shadow_offset;\n"
-    "out vec3 v_world;\nout vec3 v_normal;\nout vec4 v_tangent;\nout vec2 v_uv;\n"
-    "out vec4 v_color;\nout vec4 v_shadow;\n"
+    "uniform mat4 u_model;\n"
+    "uniform mat4 u_stack;\n"
+    "uniform mat4 u_viewproj;\n"
+    "uniform mat3 u_normal;\n"
+    "uniform int u_instanced;\n"
+    "uniform int u_skinned;\n"
+    "uniform sampler2D u_joints;\n"
+    "uniform mat4 u_light_viewproj;\n"
+    "uniform float u_shadow_offset;\n"
+    "uniform float u_time;\n"
+    "uniform vec3 u_sway;\n"
+    "out vec3 v_world;\n"
+    "out vec3 v_normal;\n"
+    "out vec4 v_tangent;\n"
+    "out vec2 v_uv;\n"
+    "out vec4 v_color;\n"
+    "out vec4 v_shadow;\n"
     "mat4 joint(uint j) {\n"
     "    int x = int(j) * 4;\n"
     "    return mat4(texelFetch(u_joints, ivec2(x, 0), 0), texelFetch(u_joints, ivec2(x + 1, 0), 0),\n"
     "                texelFetch(u_joints, ivec2(x + 2, 0), 0), texelFetch(u_joints, ivec2(x + 3, 0), 0));\n"
+    "}\n"
+    "/* Wind: layered waves whose phase depends on where the vertex is, with slow gusts. */\n"
+    "vec3 wind(vec3 world, float height) {\n"
+    "    float phase = dot(world.xz, vec2(0.37, 0.23)) + world.y * 0.15;\n"
+    "    float t = u_time * u_sway.y;\n"
+    "    float gust = sin(t * 0.37 + phase * 0.3) * 0.5 + 0.5;\n"
+    "    float x = sin(t + phase) * 0.55 + sin(t * 2.17 + phase * 1.7) * 0.3 + sin(t * 4.63 + phase * 2.9) * 0.15;\n"
+    "    float z = sin(t * 1.31 + phase * 1.1) * 0.4 + sin(t * 3.7 + phase * 2.3) * 0.15;\n"
+    "    float weight = u_sway.z > 0.5 ? clamp(height, 0.0, 4.0) : 1.0;\n"
+    "    return vec3(x * (0.6 + gust * 0.8), x * 0.08, z) * u_sway.x * weight;\n"
     "}\n"
     "void main() {\n"
     "    vec4 position = vec4(a_position, 1.0);\n"
@@ -561,6 +604,8 @@ static const char *vertex3_source =
     "        v_color *= a_instance_color;\n"
     "    }\n"
     "    vec4 world = model * position;\n"
+    "    if (u_sway.x != 0.0)\n"
+    "        world.xyz += wind(world.xyz, a_position.y);\n"
     "    v_world = world.xyz;\n"
     "    v_normal = normal_matrix * normal;\n"
     "    v_tangent = vec4(mat3(model) * tangent, a_tangent.w);\n"
@@ -570,37 +615,230 @@ static const char *vertex3_source =
     "    v_shadow = u_light_viewproj * vec4(world.xyz + offset, 1.0);\n"
     "    gl_Position = u_viewproj * world;\n"
     "}\n";
-/* Lighting: the original Blinn-Phong for plain draws, or PBR metallic-roughness (computed in
-   linear light) for draws with a material. The sun casts shadows through the shadow map. */
-static const char *fragment3_source =
+
+/* The sky as a function of direction: a gradient from the ground to the horizon to the top,
+   a glow around the sun, the sun and moon, stars, and moving clouds. Included by the 3D
+   shader (light from the sky, reflections), the sky itself, and the haze effect. */
+static const char *sky_source =
+    "uniform int u_sky;\n"
+    "uniform vec3 u_sky_zenith;\n"
+    "uniform vec3 u_sky_horizon;\n"
+    "uniform vec3 u_sky_ground;\n"
+    "uniform vec3 u_sky_sun_dir;\n"
+    "uniform vec4 u_sky_sun;\n"
+    "uniform vec4 u_sky_moon;\n"
+    "uniform vec3 u_sky_glow;\n"
+    "uniform vec4 u_sky_clouds;\n"
+    "uniform vec4 u_sky_cloud_shape;\n"
+    "uniform vec3 u_sky_cloud_color;\n"
+    "uniform float u_sky_stars;\n"
+    "uniform float u_sky_ambient;\n"
+    "float sky_hash(vec2 p) {\n"
+    "    p = fract(p * vec2(123.34, 456.21));\n"
+    "    p += dot(p, p + 45.32);\n"
+    "    return fract(p.x * p.y);\n"
+    "}\n"
+    "float sky_noise(vec2 p) {\n"
+    "    vec2 i = floor(p), f = fract(p);\n"
+    "    f = f * f * (3.0 - 2.0 * f);\n"
+    "    return mix(mix(sky_hash(i), sky_hash(i + vec2(1.0, 0.0)), f.x),\n"
+    "               mix(sky_hash(i + vec2(0.0, 1.0)), sky_hash(i + vec2(1.0, 1.0)), f.x), f.y);\n"
+    "}\n"
+    "float sky_fbm(vec2 p, int octaves) {\n"
+    "    float sum = 0.0, amplitude = 0.5;\n"
+    "    mat2 turn = mat2(1.6, 1.2, -1.2, 1.6);\n"
+    "    for (int i = 0; i < 6; i++) {\n"
+    "        if (i >= octaves) break;\n"
+    "        sum += amplitude * sky_noise(p);\n"
+    "        p = turn * p;\n"
+    "        amplitude *= 0.5;\n"
+    "    }\n"
+    "    return sum;\n"
+    "}\n"
+    "/* The sky without its sun, moon, stars, and clouds: the light it gives. */\n"
+    "vec3 sky_base(vec3 d) {\n"
+    "    vec3 c;\n"
+    "    if (d.y >= 0.0)\n"
+    "        c = mix(u_sky_horizon, u_sky_zenith, pow(d.y, 0.5));\n"
+    "    else\n"
+    "        c = mix(u_sky_horizon, u_sky_ground, clamp(-d.y * 5.0, 0.0, 1.0));\n"
+    "    float s = max(dot(d, u_sky_sun_dir), 0.0);\n"
+    "    float horizon = 1.0 - clamp(abs(d.y), 0.0, 1.0);\n"
+    "    c += u_sky_glow * (pow(s, 6.0) * 0.5 * (0.4 + horizon) + pow(s, 48.0) * 1.2);\n"
+    "    return c;\n"
+    "}\n"
+    "/* The sky blurred, as rough surfaces reflect it and as it lights things from all around. */\n"
+    "vec3 sky_soft(vec3 d) {\n"
+    "    vec3 high = mix(u_sky_horizon, u_sky_zenith, 0.65);\n"
+    "    vec3 low = mix(u_sky_horizon, u_sky_ground, 0.6);\n"
+    "    return mix(low, high, smoothstep(-0.6, 0.6, d.y)) +\n"
+    "           u_sky_glow * 0.15 * max(dot(d, u_sky_sun_dir), 0.0);\n"
+    "}\n"
+    "/* How much cloud covers a direction (0 to 1), and how lit the cloud is there. */\n"
+    "float sky_cloud(vec3 d, out float light) {\n"
+    "    light = 1.0;\n"
+    "    if (u_sky_clouds.x <= 0.0 || d.y <= 0.0) return 0.0;\n"
+    "    vec2 p = d.xz / (d.y + u_sky_cloud_shape.x) * u_sky_clouds.z;\n"
+    "    p += vec2(1.0, 0.35) * u_time * u_sky_clouds.w;\n"
+    "    int detail = int(u_sky_cloud_shape.z);\n"
+    "    float n = sky_fbm(p, detail);\n"
+    "    float edge = 1.0 - u_sky_clouds.x;\n"
+    "    float cover = smoothstep(edge, edge + u_sky_cloud_shape.y, n);\n"
+    "    vec2 toward = normalize(u_sky_sun_dir.xz + vec2(1e-4)) * 0.2;\n"
+    "    float thick = smoothstep(edge, edge + 0.45, sky_fbm(p + toward, max(detail - 2, 2)));\n"
+    "    light = mix(1.0, exp(-thick * 2.5), 0.85);\n"
+    "    return cover * smoothstep(0.0, 0.12, d.y);\n"
+    "}\n"
+    "vec3 sky_color(vec3 d, bool clouds, bool discs) {\n"
+    "    vec3 c = sky_base(d);\n"
+    "    float s = dot(d, u_sky_sun_dir);\n"
+    "    if (discs) {\n"
+    "        if (u_sky_stars > 0.0 && d.y > 0.0) {\n"
+    "            vec3 q = d * 260.0;\n"
+    "            vec3 cell = floor(q);\n"
+    "            float h = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);\n"
+    "            if (h > 0.996) {\n"
+    "                float r = length(fract(q) - 0.5);\n"
+    "                float twinkle = 0.6 + 0.4 * sin(u_time * (2.0 + h * 40.0) + h * 100.0);\n"
+    "                c += vec3(0.9, 0.95, 1.0) * u_sky_stars * 3.0 * smoothstep(0.35, 0.0, r) * twinkle *\n"
+    "                     smoothstep(0.0, 0.2, d.y);\n"
+    "            }\n"
+    "        }\n"
+    "        float sun = cos(radians(u_sky_sun.w));\n"
+    "        c += u_sky_sun.rgb * smoothstep(sun - (1.0 - sun) * 0.25, sun, s);\n"
+    "        float m = -s;\n"
+    "        float moon = cos(radians(u_sky_moon.w));\n"
+    "        c += u_sky_moon.rgb * (smoothstep(moon - (1.0 - moon) * 0.3, moon, m) +\n"
+    "                               0.03 * pow(max(m, 0.0), 32.0));\n"
+    "    }\n"
+    "    if (clouds) {\n"
+    "        float light;\n"
+    "        float cover = sky_cloud(d, light);\n"
+    "        if (cover > 0.0) {\n"
+    "            float toward = max(s, 0.0);\n"
+    "            vec3 shade = mix(u_sky_horizon, u_sky_zenith, 0.35) * 0.55;\n"
+    "            vec3 lit = u_sky_cloud_color + u_sky_glow * pow(toward, 6.0) * 0.8;\n"
+    "            vec3 cloud = mix(shade, lit, light) + u_sky_sun.rgb * 0.004 * pow(toward, 24.0) * light;\n"
+    "            c = mix(c, cloud, cover * u_sky_clouds.y);\n"
+    "        }\n"
+    "    }\n"
+    "    return c;\n"
+    "}\n";
+
+/* Tone curves: light of any brightness to the 0 to 1 of the screen. 0 none (clipped), 1 ACES,
+   2 filmic, 3 Reinhard, 4 AgX. */
+static const char *tonemap_source =
+    "vec3 aces(vec3 v) {\n"
+    "    const mat3 i = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);\n"
+    "    const mat3 o = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);\n"
+    "    v = i * v;\n"
+    "    vec3 a = v * (v + 0.0245786) - 0.000090537;\n"
+    "    vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;\n"
+    "    return clamp(o * (a / b), 0.0, 1.0);\n"
+    "}\n"
+    "vec3 uncharted(vec3 x) {\n"
+    "    const float A = 0.15, B = 0.50, C = 0.10, D = 0.20, E = 0.02, F = 0.30;\n"
+    "    return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;\n"
+    "}\n"
+    "vec3 filmic(vec3 c) {\n"
+    "    return clamp(uncharted(c * 2.0) / uncharted(vec3(11.2)), 0.0, 1.0);\n"
+    "}\n"
+    "vec3 agx(vec3 v) {\n"
+    "    const mat3 m = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,\n"
+    "                        0.0784335999999992, 0.878468636469772, 0.0784336,\n"
+    "                        0.0792237451477643, 0.0791661274605434, 0.879142973793104);\n"
+    "    const mat3 back = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,\n"
+    "                           -0.0980208811401368, 1.15190312990417, -0.0980434501171241,\n"
+    "                           -0.0990297440797205, -0.0989611768448433, 1.15107367264116);\n"
+    "    const float low = -12.47393, high = 4.026069;\n"
+    "    v = m * max(v, vec3(1e-10));\n"
+    "    v = (clamp(log2(v), low, high) - low) / (high - low);\n"
+    "    vec3 x2 = v * v, x4 = x2 * x2;\n"
+    "    v = 15.5 * x4 * x2 - 40.14 * x4 * v + 31.96 * x4 - 6.868 * x2 * v + 0.4298 * x2 + 0.1191 * v - 0.00232;\n"
+    "    return clamp(pow(max(back * v, 0.0), vec3(2.2)), 0.0, 1.0);\n"
+    "}\n"
+    "vec3 tonemap(vec3 c, int mode) {\n"
+    "    if (mode == 1) return aces(c);\n"
+    "    if (mode == 2) return filmic(c);\n"
+    "    if (mode == 3) return c / (1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722)));\n"
+    "    if (mode == 4) return agx(c);\n"
+    "    return clamp(c, 0.0, 1.0);\n"
+    "}\n";
+
+static const char *fragment3_head =
     "#version 330 core\n"
-    "in vec3 v_world;\nin vec3 v_normal;\nin vec4 v_tangent;\nin vec2 v_uv;\nin vec4 v_color;\n"
+    "in vec3 v_world;\n"
+    "in vec3 v_normal;\n"
+    "in vec4 v_tangent;\n"
+    "in vec2 v_uv;\n"
+    "in vec4 v_color;\n"
     "in vec4 v_shadow;\n"
-    "uniform sampler2D u_texture;\nuniform sampler2D u_normal_map;\n"
-    "uniform sampler2D u_metal_rough;\nuniform sampler2D u_emissive_map;\n"
-    "uniform sampler2D u_occlusion_map;\nuniform sampler2DShadow u_shadow_map;\n"
+    "uniform sampler2D u_texture;\n"
+    "uniform sampler2D u_normal_map;\n"
+    "uniform sampler2D u_metal_rough;\n"
+    "uniform sampler2D u_emissive_map;\n"
+    "uniform sampler2D u_occlusion_map;\n"
+    "uniform sampler2DShadow u_shadow_map;\n"
     "uniform vec4 u_tint;\n"
-    "uniform int u_lit;\nuniform int u_pbr;\nuniform int u_has_normal_map;\nuniform int u_shadows;\n"
-    "uniform vec3 u_ambient;\nuniform vec3 u_sun_direction;\nuniform vec3 u_sun_color;\n"
+    "uniform int u_lit;\n"
+    "uniform int u_pbr;\n"
+    "uniform int u_has_normal_map;\n"
+    "uniform int u_shadows;\n"
+    "uniform int u_hdr;\n"
+    "uniform vec3 u_ambient;\n"
+    "uniform vec3 u_sun_direction;\n"
+    "uniform vec3 u_sun_color;\n"
+    "uniform float u_sun_strength;\n"
     "uniform int u_light_count;\n"
-    "uniform vec4 u_light_position[8];\nuniform vec3 u_light_color[8];\n"
-    "uniform vec3 u_eye;\nuniform float u_shininess;\nuniform float u_specular;\n"
-    "uniform vec3 u_fog_color;\nuniform vec2 u_fog_range;\n"
-    "uniform float u_metallic;\nuniform float u_roughness;\nuniform vec3 u_emissive;\n"
-    "uniform float u_normal_scale;\nuniform float u_occlusion_strength;\n"
-    "uniform float u_alpha_cutoff;\nuniform float u_shadow_strength;\nuniform vec2 u_shadow_texel;\n"
-    "out vec4 o_color;\n"
+    "uniform vec4 u_light_position[8];\n"
+    "uniform vec3 u_light_color[8];\n"
+    "uniform vec3 u_eye;\n"
+    "uniform float u_shininess;\n"
+    "uniform float u_specular;\n"
+    "uniform vec3 u_fog_color;\n"
+    "uniform vec2 u_fog_range;\n"
+    "uniform float u_metallic;\n"
+    "uniform float u_roughness;\n"
+    "uniform vec3 u_emissive;\n"
+    "uniform float u_normal_scale;\n"
+    "uniform float u_occlusion_strength;\n"
+    "uniform float u_alpha_cutoff;\n"
+    "uniform float u_shadow_strength;\n"
+    "uniform float u_shadow_soft;\n"
+    "uniform vec2 u_shadow_texel;\n"
+    "uniform vec4 u_water;\n"
+    "uniform float u_time;\n"
+    "uniform float u_mark;\n"
+    "layout(location = 0) out vec4 o_color;\n"
+    "layout(location = 1) out vec4 o_info;\n";
+
+/* Lighting: the original Blinn-Phong for plain draws, or PBR metallic-roughness (computed in
+   linear light) for draws with a material. The sun casts soft shadows through the shadow map;
+   with a sky, the sky lights and is reflected; water waves and reflects. With effects on, the
+   result stays linear for them. */
+static const char *fragment3_body =
     "const float PI = 3.14159265;\n"
+    "const vec2 POISSON[16] = vec2[](\n"
+    "    vec2(-0.94201624, -0.39906216), vec2(0.94558609, -0.76890725), vec2(-0.09418410, -0.92938870),\n"
+    "    vec2(0.34495938, 0.29387760), vec2(-0.91588581, 0.45771432), vec2(-0.81544232, -0.87912464),\n"
+    "    vec2(-0.38277543, 0.27676845), vec2(0.97484398, 0.75648379), vec2(0.44323325, -0.97511554),\n"
+    "    vec2(0.53742981, -0.47373420), vec2(-0.26496911, -0.41893023), vec2(0.79197514, 0.19090188),\n"
+    "    vec2(-0.24188840, 0.99706507), vec2(-0.81409955, 0.91437590), vec2(0.19984126, 0.78641367),\n"
+    "    vec2(0.14383161, -0.14100790));\n"
     "vec3 linear(vec3 c) { return pow(max(c, 0.0), vec3(2.2)); }\n"
+    "/* Soft shadows: sixteen filtered taps of the shadow map in a disc turned differently at every\n"
+    "   pixel, so the edge blurs instead of stepping. */\n"
     "float sunlit() {\n"
     "    if (u_shadows == 0) return 1.0;\n"
     "    vec3 p = v_shadow.xyz / v_shadow.w * 0.5 + 0.5;\n"
     "    if (p.x <= 0.0 || p.x >= 1.0 || p.y <= 0.0 || p.y >= 1.0 || p.z >= 1.0) return 1.0;\n"
+    "    float a = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"
+    "    mat2 turn = mat2(cos(a), sin(a), -sin(a), cos(a));\n"
+    "    vec2 spread = u_shadow_texel * u_shadow_soft;\n"
     "    float lit = 0.0;\n"
-    "    for (int x = -1; x <= 1; x++)\n"
-    "        for (int y = -1; y <= 1; y++)\n"
-    "            lit += texture(u_shadow_map, vec3(p.xy + vec2(x, y) * u_shadow_texel, p.z - 0.0005));\n"
-    "    return mix(1.0, lit / 9.0, u_shadow_strength);\n"
+    "    for (int i = 0; i < 16; i++)\n"
+    "        lit += texture(u_shadow_map, vec3(p.xy + turn * POISSON[i] * spread, p.z - 0.0005));\n"
+    "    return mix(1.0, lit / 16.0, u_shadow_strength);\n"
     "}\n"
     "vec3 surface_normal() {\n"
     "    vec3 n = normalize(v_normal);\n"
@@ -613,6 +851,23 @@ static const char *fragment3_source =
     "        n = normalize(mat3(t, b, n) * m);\n"
     "    }\n"
     "    return n;\n"
+    "}\n"
+    "/* Water: moving waves bend the normal (in world space, so neighboring tiles join up). */\n"
+    "float water_height(vec2 p) {\n"
+    "    float t = u_time * u_water.w;\n"
+    "    float h = sin(dot(p, vec2(0.8, 0.6)) + t * 1.3) * 0.5;\n"
+    "    h += sin(dot(p, vec2(-0.7, 0.9)) * 1.7 + t * 1.9) * 0.3;\n"
+    "    h += sky_noise(p * 1.9 + vec2(t * 0.4, t * 0.25)) * 0.45;\n"
+    "    h += sky_noise(p * 4.3 - vec2(t * 0.6, -t * 0.3)) * 0.2;\n"
+    "    h += sky_noise(p * 9.7 + vec2(-t * 0.9, t * 0.7)) * 0.08;\n"
+    "    return h;\n"
+    "}\n"
+    "vec3 water_normal(vec3 n) {\n"
+    "    vec2 p = v_world.xz / max(u_water.z, 0.01);\n"
+    "    float e = 0.05;\n"
+    "    float h = water_height(p);\n"
+    "    float dx = (water_height(p + vec2(e, 0.0)) - h) / e, dz = (water_height(p + vec2(0.0, e)) - h) / e;\n"
+    "    return normalize(n + vec3(-dx, 0.0, -dz) * u_water.y * 0.18);\n"
     "}\n"
     "vec3 brdf(vec3 n, vec3 v, vec3 l, vec3 albedo, float metal, float rough, vec3 radiance) {\n"
     "    float nl = dot(n, l);\n"
@@ -630,10 +885,20 @@ static const char *fragment3_source =
     "    vec3 diffuse = (1.0 - F) * (1.0 - metal) * albedo / PI;\n"
     "    return (diffuse + specular) * radiance * nl;\n"
     "}\n"
+    "/* How much of the surroundings a surface reflects, by angle and roughness (Karis' fit). */\n"
+    "vec2 env_brdf(float nv, float rough) {\n"
+    "    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);\n"
+    "    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);\n"
+    "    vec4 r = rough * c0 + c1;\n"
+    "    float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;\n"
+    "    return vec2(-1.04, 1.04) * a + r.zw;\n"
+    "}\n"
     "void main() {\n"
     "    vec4 base = texture(u_texture, v_uv) * v_color * u_tint;\n"
     "    if (base.a < max(u_alpha_cutoff, 0.004)) discard;\n"
     "    vec3 color = base.rgb;\n"
+    "    float alpha = base.a;\n"
+    "    bool water = u_water.x > 0.5;\n"
     "    if (u_pbr != 0) {\n"
     "        vec3 albedo = linear(base.rgb);\n"
     "        color = albedo;\n"
@@ -642,15 +907,28 @@ static const char *fragment3_source =
     "            float rough = clamp(u_roughness * mr.g, 0.04, 1.0);\n"
     "            float metal = clamp(u_metallic * mr.b, 0.0, 1.0);\n"
     "            vec3 n = surface_normal();\n"
+    "            if (water) n = water_normal(n);\n"
     "            vec3 v = normalize(u_eye - v_world);\n"
+    "            float nv = max(dot(n, v), 1e-4);\n"
     "            float occlusion = mix(1.0, texture(u_occlusion_map, v_uv).r, u_occlusion_strength);\n"
-    "            /* no environment map: metals reflect the ambient light and some sky */\n"
-    "            vec3 f0 = mix(vec3(0.04), albedo, metal);\n"
-    "            vec3 sky = linear(u_ambient) + linear(u_sun_color) * 0.25;\n"
-    "            color = (linear(u_ambient) * albedo * (1.0 - metal) + sky * f0 * (1.0 - rough * 0.5)) *\n"
-    "                    occlusion;\n"
-    "            color += brdf(n, v, normalize(-u_sun_direction), albedo, metal, rough,\n"
-    "                          linear(u_sun_color) * PI) * sunlit();\n"
+    "            vec3 f0 = water ? vec3(0.02) : mix(vec3(0.04), albedo, metal);\n"
+    "            if (u_sky != 0) {\n"
+    "                /* the sky lights the surface from all around, and shows in it */\n"
+    "                vec3 r = reflect(-v, n);\n"
+    "                vec3 sharp = sky_color(r, rough < 0.35, false);\n"
+    "                vec3 surroundings = mix(sharp, sky_soft(r), smoothstep(0.0, 0.8, rough)) * u_sky_ambient;\n"
+    "                vec2 ab = env_brdf(nv, rough);\n"
+    "                vec3 irradiance = sky_soft(n) * u_sky_ambient + linear(u_ambient);\n"
+    "                color = (irradiance * albedo * (1.0 - metal) * (water ? 0.35 : 1.0) +\n"
+    "                         surroundings * (f0 * ab.x + ab.y)) * occlusion;\n"
+    "            } else {\n"
+    "                /* no environment: metals reflect the ambient light and some sky */\n"
+    "                vec3 sky = linear(u_ambient) + linear(u_sun_color) * 0.25;\n"
+    "                color = (linear(u_ambient) * albedo * (1.0 - metal) + sky * f0 * (1.0 - rough * 0.5)) *\n"
+    "                        occlusion;\n"
+    "            }\n"
+    "            color += brdf(n, v, normalize(-u_sun_direction), water ? albedo * 0.35 : albedo, metal,\n"
+    "                          rough, linear(u_sun_color) * PI * u_sun_strength) * sunlit();\n"
     "            for (int i = 0; i < u_light_count; i++) {\n"
     "                vec3 delta = u_light_position[i].xyz - v_world;\n"
     "                float distance = length(delta);\n"
@@ -658,20 +936,25 @@ static const char *fragment3_source =
     "                color += brdf(n, v, delta / max(distance, 0.0001), albedo, metal, rough,\n"
     "                              linear(u_light_color[i]) * PI * reach * reach);\n"
     "            }\n"
+    "            if (water)\n"
+    "                alpha = mix(base.a, 1.0, 0.02 + 0.98 * pow(1.0 - nv, 5.0));\n"
     "        }\n"
     "        color += u_emissive * linear(texture(u_emissive_map, v_uv).rgb);\n"
-    "        color = pow(max(color, 0.0), vec3(1.0 / 2.2));\n"
+    "        if (u_hdr == 0) color = pow(max(color, 0.0), vec3(1.0 / 2.2));\n"
     "    } else if (u_lit != 0) {\n"
     "        vec3 n = surface_normal();\n"
     "        vec3 to_eye = normalize(u_eye - v_world);\n"
     "        vec3 light = u_ambient;\n"
+    "        if (u_sky != 0)\n"
+    "            light += pow(sky_soft(n) * u_sky_ambient, vec3(1.0 / 2.2));\n"
     "        vec3 shine = vec3(0.0);\n"
     "        vec3 l = normalize(-u_sun_direction);\n"
+    "        vec3 sun_color = u_sun_color * u_sun_strength;\n"
     "        float d = max(dot(n, l), 0.0);\n"
     "        float sun = d > 0.0 ? sunlit() : 1.0;\n"
-    "        light += u_sun_color * d * sun;\n"
+    "        light += sun_color * d * sun;\n"
     "        if (d > 0.0 && u_specular > 0.0)\n"
-    "            shine += u_sun_color * sun * pow(max(dot(n, normalize(l + to_eye)), 0.0), u_shininess);\n"
+    "            shine += sun_color * sun * pow(max(dot(n, normalize(l + to_eye)), 0.0), u_shininess);\n"
     "        for (int i = 0; i < u_light_count; i++) {\n"
     "            vec3 delta = u_light_position[i].xyz - v_world;\n"
     "            float distance = length(delta);\n"
@@ -686,12 +969,347 @@ static const char *fragment3_source =
     "        }\n"
     "        color = color * light + shine * u_specular;\n"
     "    }\n"
+    "    vec3 fog_color = u_fog_color;\n"
+    "    if (u_hdr != 0) {\n"
+    "        /* effects take linear light: plain draws are converted, and so is the fog */\n"
+    "        if (u_pbr == 0) color = linear(color);\n"
+    "        fog_color = linear(fog_color);\n"
+    "    }\n"
     "    if (u_fog_range.y > u_fog_range.x) {\n"
     "        float fog = clamp((distance(u_eye, v_world) - u_fog_range.x) /\n"
     "                          (u_fog_range.y - u_fog_range.x), 0.0, 1.0);\n"
-    "        color = mix(color, u_fog_color, fog);\n"
+    "        color = mix(color, fog_color, fog);\n"
     "    }\n"
-    "    o_color = vec4(color, base.a);\n"
+    "    o_color = vec4(color, alpha);\n"
+    "    /* what passes read about the surface: its mark and metalness, its normal, its roughness */\n"
+    "    vec3 info_n = surface_normal();\n"
+    "    if (water) info_n = water_normal(info_n);\n"
+    "    float info_rough = 1.0, info_metal = 0.0;\n"
+    "    if (u_pbr != 0) {\n"
+    "        vec4 mr = texture(u_metal_rough, v_uv);\n"
+    "        info_rough = clamp(u_roughness * mr.g, 0.04, 1.0);\n"
+    "        info_metal = clamp(u_metallic * mr.b, 0.0, 1.0);\n"
+    "    }\n"
+    "    vec2 oct = info_n.xy / (abs(info_n.x) + abs(info_n.y) + abs(info_n.z));\n"
+    "    if (info_n.z < 0.0) oct = (1.0 - abs(oct.yx)) * vec2(oct.x >= 0.0 ? 1.0 : -1.0, oct.y >= 0.0 ? 1.0 : -1.0);\n"
+    "    o_info = vec4(u_mark * 4.0 + floor(info_metal * 3.0 + 0.5), oct, info_rough);\n"
+    "}\n";
+
+/* Effects draw one triangle over the whole target. */
+static const char *fullscreen_source =
+    "#version 330 core\n"
+    "out vec2 v_uv;\n"
+    "void main() {\n"
+    "    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+    "    v_uv = p;\n"
+    "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char *post_head =
+    "#version 330 core\n"
+    "in vec2 v_uv;\n"
+    "layout(location = 0) out vec4 o_color;\n"
+    "layout(location = 1) out vec4 o_info;\n"
+    "uniform sampler2D u_color;\n"
+    "uniform sampler2D u_depth;\n"
+    "uniform sampler2D u_extra;\n"
+    "uniform sampler2D u_extra2;\n"
+    "uniform sampler2D u_rays;\n"
+    "uniform sampler2DShadow u_shadow_map;\n"
+    "uniform mat4 u_inverse;\n"
+    "uniform mat4 u_viewproj;\n"
+    "uniform mat4 u_light_viewproj;\n"
+    "uniform vec3 u_eye;\n"
+    "uniform vec2 u_texel;\n"
+    "uniform float u_time;\n"
+    "uniform vec3 u_sun_direction;\n"
+    "uniform vec3 u_sun_light;\n"
+    "uniform int u_hdr;\n"
+    "uniform vec4 u_params[4];\n"
+    "float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }\n"
+    "vec3 world_at(vec2 uv, float depth) {\n"
+    "    vec4 p = u_inverse * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);\n"
+    "    return p.xyz / p.w;\n"
+    "}\n"
+    "vec3 ray_at(vec2 uv) { return normalize(world_at(uv, 1.0) - world_at(uv, 0.0)); }\n"
+    "float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }\n";
+
+static const char *sky_main =
+    "void main() {\n"
+    "    vec3 c = sky_color(ray_at(v_uv), true, true);\n"
+    "    if (u_hdr == 0) c = pow(aces(c), vec3(1.0 / 2.2));\n"
+    "    o_color = vec4(c, 1.0);\n"
+    "    o_info = vec4(0.0);\n"
+    "}\n";
+
+static const char *ssao_source =
+    "vec3 position_at(vec2 uv) { return world_at(uv, texture(u_depth, uv).r); }\n"
+    "void main() {\n"
+    "    vec2 t = u_texel;\n"
+    "    vec2 uv = (floor(v_uv / t) + 0.5) * t; /* the middle of a full-size texel */\n"
+    "    float depth = texture(u_depth, uv).r;\n"
+    "    if (depth >= 1.0) { o_color = vec4(1.0); return; }\n"
+    "    vec3 p = world_at(uv, depth);\n"
+    "    vec3 x1 = position_at(uv + vec2(t.x, 0.0)) - p, x0 = p - position_at(uv - vec2(t.x, 0.0));\n"
+    "    vec3 y1 = position_at(uv + vec2(0.0, t.y)) - p, y0 = p - position_at(uv - vec2(0.0, t.y));\n"
+    "    vec3 n = normalize(cross(length(x1) < length(x0) ? x1 : x0, length(y1) < length(y0) ? y1 : y0));\n"
+    "    if (dot(n, u_eye - p) < 0.0) n = -n;\n"
+    "    float radius = u_params[0].x;\n"
+    "    float a = ign(gl_FragCoord.xy) * 6.2831853;\n"
+    "    vec3 side = normalize(abs(n.y) < 0.99 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));\n"
+    "    vec3 other = cross(n, side);\n"
+    "    vec3 tx = side * cos(a) + other * sin(a), ty = -side * sin(a) + other * cos(a);\n"
+    "    float eye_distance = length(p - u_eye);\n"
+    "    float hidden = 0.0;\n"
+    "    for (int i = 0; i < 12; i++) {\n"
+    "        float fi = float(i) + 0.5;\n"
+    "        float r = sqrt(fi / 12.0);\n"
+    "        float turn = fi * 2.39996;\n"
+    "        vec3 h = vec3(cos(turn) * r, sin(turn) * r, sqrt(max(1.0 - r * r, 0.0)));\n"
+    "        float reach = mix(0.2, 1.0, fract(fi * 0.618 + ign(gl_FragCoord.yx)));\n"
+    "        vec3 s = p + (tx * h.x + ty * h.y + n * h.z) * radius * reach;\n"
+    "        vec4 clip = u_viewproj * vec4(s, 1.0);\n"
+    "        if (clip.w <= 0.0) continue;\n"
+    "        vec2 suv = clip.xy / clip.w * 0.5 + 0.5;\n"
+    "        if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) continue;\n"
+    "        vec3 found = position_at(suv);\n"
+    "        if (length(found - u_eye) < length(s - u_eye) - 0.02 * radius)\n"
+    "            hidden += smoothstep(0.0, 1.0, radius / max(length(found - p), 1e-4));\n"
+    "    }\n"
+    "    float ao = clamp(1.0 - hidden / 12.0, 0.0, 1.0);\n"
+    "    o_color = vec4(vec3(pow(ao, u_params[0].y)), 1.0);\n"
+    "}\n";
+
+static const char *volume_source =
+    "void main() {\n"
+    "    float depth = texture(u_depth, v_uv).r;\n"
+    "    vec3 start = world_at(v_uv, 0.0);\n"
+    "    vec3 end = world_at(v_uv, depth);\n"
+    "    vec3 ray = end - start;\n"
+    "    float length_ = min(length(ray), u_params[0].z);\n"
+    "    vec3 dir = normalize(ray);\n"
+    "    int steps = int(u_params[1].z);\n"
+    "    float step_ = length_ / float(steps);\n"
+    "    float jitter = ign(gl_FragCoord.xy);\n"
+    "    float g = u_params[0].w;\n"
+    "    float c = dot(dir, -u_sun_direction);\n"
+    "    float phase = (1.0 - g * g) / (12.566 * pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5));\n"
+    "    float through = 1.0;\n"
+    "    float light = 0.0;\n"
+    "    for (int i = 0; i < 64; i++) {\n"
+    "        if (i >= steps) break;\n"
+    "        vec3 p = start + dir * (step_ * (float(i) + jitter));\n"
+    "        float density = u_params[0].y * exp(-max(p.y - u_params[1].y, 0.0) * u_params[1].x);\n"
+    "        float lit = 1.0;\n"
+    "        if (u_params[1].w > 0.5) {\n"
+    "            vec4 s = u_light_viewproj * vec4(p, 1.0);\n"
+    "            vec3 q = s.xyz / s.w * 0.5 + 0.5;\n"
+    "            if (q.x > 0.0 && q.x < 1.0 && q.y > 0.0 && q.y < 1.0 && q.z < 1.0)\n"
+    "                lit = texture(u_shadow_map, vec3(q.xy, q.z - 0.001));\n"
+    "        }\n"
+    "        light += through * density * step_ * lit;\n"
+    "        through *= exp(-density * step_);\n"
+    "    }\n"
+    "    o_color = vec4(u_sun_light * light * phase * u_params[0].x, 1.0);\n"
+    "}\n";
+
+static const char *rays_mask_source =
+    "void main() {\n"
+    "    if (texture(u_depth, v_uv).r < 1.0) { o_color = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
+    "    float s = max(dot(ray_at(v_uv), -u_sun_direction), 0.0);\n"
+    "    vec3 c = min(texture(u_color, v_uv).rgb, vec3(8.0));\n"
+    "    o_color = vec4(c * pow(s, u_params[0].w), 1.0);\n"
+    "}\n";
+
+static const char *rays_source =
+    "void main() {\n"
+    "    vec2 uv = v_uv;\n"
+    "    vec2 delta = (uv - u_params[0].xy) * (u_params[1].x / 64.0);\n"
+    "    uv -= delta * ign(gl_FragCoord.xy);\n"
+    "    float weight = 1.0;\n"
+    "    vec3 sum = vec3(0.0);\n"
+    "    for (int i = 0; i < 64; i++) {\n"
+    "        uv -= delta;\n"
+    "        sum += texture(u_color, uv).rgb * weight;\n"
+    "        weight *= u_params[0].w;\n"
+    "    }\n"
+    "    o_color = vec4(sum / 64.0 * u_params[0].z, 1.0);\n"
+    "}\n";
+
+static const char *combine_source =
+    "void main() {\n"
+    "    vec4 scene = texture(u_color, v_uv);\n"
+    "    float depth = texture(u_depth, v_uv).r;\n"
+    "    vec3 c = scene.rgb;\n"
+    "    if (u_params[0].x > 0.0 && depth < 1.0) {\n"
+    "        float ao = 0.0;\n"
+    "        for (int x = -1; x <= 1; x++)\n"
+    "            for (int y = -1; y <= 1; y++)\n"
+    "                ao += texture(u_extra, v_uv + vec2(x, y) * u_texel * 2.0).r;\n"
+    "        c *= mix(1.0, ao / 9.0, u_params[0].x);\n"
+    "    }\n"
+    "    if (u_params[0].y > 0.0 && depth < 1.0) {\n"
+    "        vec3 p = world_at(v_uv, depth);\n"
+    "        vec3 d = p - u_eye;\n"
+    "        float far = length(d);\n"
+    "        float height = max(min(p.y, u_eye.y) - u_params[0].w, 0.0);\n"
+    "        float amount = 1.0 - exp(-far * u_params[0].y * exp(-height * u_params[0].z));\n"
+    "        vec3 haze = u_params[1].w > 0.5 ? sky_base(d / far) * u_sky_ambient : u_params[1].rgb;\n"
+    "        c = mix(c, haze, amount);\n"
+    "    }\n"
+    "    if (u_params[2].x > 0.0) {\n"
+    "        vec3 v = vec3(0.0);\n"
+    "        v += texture(u_extra2, v_uv + vec2(-0.5, -0.5) * u_texel * 2.0).rgb;\n"
+    "        v += texture(u_extra2, v_uv + vec2(0.5, -0.5) * u_texel * 2.0).rgb;\n"
+    "        v += texture(u_extra2, v_uv + vec2(-0.5, 0.5) * u_texel * 2.0).rgb;\n"
+    "        v += texture(u_extra2, v_uv + vec2(0.5, 0.5) * u_texel * 2.0).rgb;\n"
+    "        c += v * 0.25;\n"
+    "    }\n"
+    "    if (u_params[2].y > 0.0)\n"
+    "        c += texture(u_rays, v_uv).rgb;\n"
+    "    o_color = vec4(c, scene.a);\n"
+    "}\n";
+
+static const char *dof_source =
+    "float blur_at(vec2 uv, float focus) {\n"
+    "    float d = length(world_at(uv, texture(u_depth, uv).r) - u_eye);\n"
+    "    return clamp(abs(d - focus) / max(u_params[0].z, 1e-3), 0.0, 1.0);\n"
+    "}\n"
+    "void main() {\n"
+    "    float focus = u_params[0].y;\n"
+    "    if (focus <= 0.0) {\n"
+    "        focus = 0.0;\n"
+    "        for (int i = 0; i < 5; i++) {\n"
+    "            vec2 o = vec2(i == 1 ? 0.02 : i == 2 ? -0.02 : 0.0, i == 3 ? 0.02 : i == 4 ? -0.02 : 0.0);\n"
+    "            focus += length(world_at(vec2(0.5) + o, texture(u_depth, vec2(0.5) + o).r) - u_eye);\n"
+    "        }\n"
+    "        focus /= 5.0;\n"
+    "    }\n"
+    "    float own = blur_at(v_uv, focus);\n"
+    "    vec4 center = texture(u_color, v_uv);\n"
+    "    vec3 sum = center.rgb;\n"
+    "    float total = 1.0;\n"
+    "    float spin = ign(gl_FragCoord.xy) * 6.2831853;\n"
+    "    for (int i = 0; i < 32; i++) {\n"
+    "        float fi = float(i) + 0.5;\n"
+    "        float r = sqrt(fi / 32.0);\n"
+    "        float a = fi * 2.39996 + spin;\n"
+    "        vec2 uv = v_uv + vec2(cos(a), sin(a)) * r * own * u_params[0].x * u_texel;\n"
+    "        float theirs = blur_at(uv, focus);\n"
+    "        float w = smoothstep(r * own - 0.1, r * own + 0.05, theirs);\n"
+    "        sum += texture(u_color, uv).rgb * w;\n"
+    "        total += w;\n"
+    "    }\n"
+    "    o_color = vec4(sum / total, center.a);\n"
+    "}\n";
+
+static const char *bloom_down_source =
+    "vec3 tap(vec2 o) { return texture(u_color, v_uv + o * u_texel).rgb; }\n"
+    "void main() {\n"
+    "    vec3 a = tap(vec2(-2.0, 2.0)), b = tap(vec2(0.0, 2.0)), c = tap(vec2(2.0, 2.0));\n"
+    "    vec3 d = tap(vec2(-2.0, 0.0)), e = tap(vec2(0.0)), f = tap(vec2(2.0, 0.0));\n"
+    "    vec3 g = tap(vec2(-2.0, -2.0)), h = tap(vec2(0.0, -2.0)), i = tap(vec2(2.0, -2.0));\n"
+    "    vec3 j = tap(vec2(-1.0, 1.0)), k = tap(vec2(1.0, 1.0)), l = tap(vec2(-1.0, -1.0)), m = tap(vec2(1.0, -1.0));\n"
+    "    vec3 down = e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;\n"
+    "    if (u_params[0].z > 0.5) {\n"
+    "        down = min(down, vec3(64.0));\n"
+    "        float bright = max(down.r, max(down.g, down.b));\n"
+    "        float knee = max(u_params[0].y, 1e-4);\n"
+    "        float soft = clamp(bright - u_params[0].x + knee, 0.0, 2.0 * knee);\n"
+    "        soft = soft * soft / (4.0 * knee);\n"
+    "        down *= max(soft, bright - u_params[0].x) / max(bright, 1e-4);\n"
+    "    }\n"
+    "    o_color = vec4(down, 1.0);\n"
+    "}\n";
+
+static const char *bloom_up_source =
+    "vec3 tap(vec2 o) { return texture(u_color, v_uv + o * u_texel * u_params[0].x).rgb; }\n"
+    "void main() {\n"
+    "    vec3 s = tap(vec2(-1.0, 1.0)) + 2.0 * tap(vec2(0.0, 1.0)) + tap(vec2(1.0, 1.0)) +\n"
+    "             2.0 * tap(vec2(-1.0, 0.0)) + 4.0 * tap(vec2(0.0)) + 2.0 * tap(vec2(1.0, 0.0)) +\n"
+    "             tap(vec2(-1.0, -1.0)) + 2.0 * tap(vec2(0.0, -1.0)) + tap(vec2(1.0, -1.0));\n"
+    "    o_color = vec4(s / 16.0, 1.0);\n"
+    "}\n";
+
+static const char *adapt_source =
+    "void main() {\n"
+    "    float total = 0.0;\n"
+    "    for (int y = 0; y < 8; y++)\n"
+    "        for (int x = 0; x < 8; x++) {\n"
+    "            vec3 c = texture(u_color, (vec2(x, y) + 0.5) / 8.0).rgb;\n"
+    "            total += log2(max(luma(c), 1e-4));\n"
+    "        }\n"
+    "    float average = exp2(total / 64.0);\n"
+    "    float wanted = clamp(0.3 / max(average, 1e-4), u_params[0].z, u_params[0].w);\n"
+    "    float before = texture(u_extra, vec2(0.5)).r;\n"
+    "    if (before <= 0.0 || before > 100.0) before = wanted;\n"
+    "    float k = 1.0 - exp(-u_params[0].y * u_params[0].x);\n"
+    "    o_color = vec4(mix(before, wanted, k), 0.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char *tone_source =
+    "void main() {\n"
+    "    vec4 hdr = texture(u_color, v_uv);\n"
+    "    vec3 c = hdr.rgb;\n"
+    "    if (u_params[0].y > 0.0) c += texture(u_extra, v_uv).rgb * u_params[0].y;\n"
+    "    c *= u_params[0].x * mix(1.0, texture(u_extra2, vec2(0.5)).r, u_params[2].w);\n"
+    "    float warmth = u_params[1].z;\n"
+    "    c *= vec3(1.0 + warmth * 0.12, 1.0 + warmth * 0.015, 1.0 - warmth * 0.12);\n"
+    "    c = tonemap(max(c, 0.0), int(u_params[0].z));\n"
+    "    vec3 g = pow(c, vec3(1.0 / 2.2));\n"
+    "    g = clamp((g - 0.5) * u_params[0].w + 0.5, 0.0, 1.0);\n"
+    "    float l = luma(g);\n"
+    "    float spread = max(g.r, max(g.g, g.b)) - min(g.r, min(g.g, g.b));\n"
+    "    float saturation = u_params[1].x * (1.0 + u_params[1].y * (1.0 - spread));\n"
+    "    g = mix(vec3(l), g, saturation);\n"
+    "    vec3 tint = mix(u_params[2].rgb, u_params[3].rgb, smoothstep(0.0, 1.0, l));\n"
+    "    g = mix(g, g * tint, u_params[1].w);\n"
+    "    o_color = vec4(clamp(g, 0.0, 1.0), 1.0);\n"
+    "}\n";
+
+static const char *final_source =
+    "vec3 tap(vec2 uv) { return texture(u_color, uv).rgb; }\n"
+    "vec3 fxaa(vec2 uv) {\n"
+    "    vec2 t = u_texel;\n"
+    "    vec3 nw = tap(uv + vec2(-1.0, -1.0) * t), ne = tap(uv + vec2(1.0, -1.0) * t);\n"
+    "    vec3 sw = tap(uv + vec2(-1.0, 1.0) * t), se = tap(uv + vec2(1.0, 1.0) * t);\n"
+    "    vec3 m = tap(uv);\n"
+    "    float lnw = luma(nw), lne = luma(ne), lsw = luma(sw), lse = luma(se), lm = luma(m);\n"
+    "    float lo = min(lm, min(min(lnw, lne), min(lsw, lse)));\n"
+    "    float hi = max(lm, max(max(lnw, lne), max(lsw, lse)));\n"
+    "    if (hi - lo < max(0.0312, hi * 0.125)) return m;\n"
+    "    vec2 dir = vec2(-((lnw + lne) - (lsw + lse)), (lnw + lsw) - (lne + lse));\n"
+    "    float reduce = max((lnw + lne + lsw + lse) * 0.03125, 1.0 / 128.0);\n"
+    "    float smallest = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);\n"
+    "    dir = clamp(dir * smallest, vec2(-8.0), vec2(8.0)) * t;\n"
+    "    vec3 a = 0.5 * (tap(uv + dir * (1.0 / 3.0 - 0.5)) + tap(uv + dir * (2.0 / 3.0 - 0.5)));\n"
+    "    vec3 b = a * 0.5 + 0.25 * (tap(uv - dir * 0.5) + tap(uv + dir * 0.5));\n"
+    "    float lb = luma(b);\n"
+    "    return lb < lo || lb > hi ? a : b;\n"
+    "}\n"
+    "vec3 sample_(vec2 uv) { return u_params[0].x > 0.5 ? fxaa(uv) : tap(uv); }\n"
+    "void main() {\n"
+    "    vec2 uv = v_uv;\n"
+    "    vec3 c;\n"
+    "    if (u_params[0].w > 0.0) {\n"
+    "        vec2 o = (uv - 0.5) * u_params[0].w * 0.012;\n"
+    "        c = vec3(sample_(uv + o).r, sample_(uv).g, sample_(uv - o).b);\n"
+    "    } else\n"
+    "        c = sample_(uv);\n"
+    "    if (u_params[1].x > 0.0) {\n"
+    "        vec3 around = tap(uv + vec2(u_texel.x, 0.0)) + tap(uv - vec2(u_texel.x, 0.0)) +\n"
+    "                      tap(uv + vec2(0.0, u_texel.y)) + tap(uv - vec2(0.0, u_texel.y));\n"
+    "        c = max(c + (c * 4.0 - around) * u_params[1].x * 0.25, 0.0);\n"
+    "    }\n"
+    "    if (u_params[0].y > 0.0) {\n"
+    "        vec2 d = (uv - 0.5) * vec2(u_texel.y / u_texel.x, 1.0);\n"
+    "        c *= 1.0 - u_params[0].y * smoothstep(0.25, 0.95, length(d) * 1.2);\n"
+    "    }\n"
+    "    if (u_params[0].z > 0.0) {\n"
+    "        float n = fract(sin(dot(gl_FragCoord.xy + fract(u_time) * 517.0, vec2(12.9898, 78.233))) * 43758.5453);\n"
+    "        c += (n - 0.5) * u_params[0].z * 0.12 * (1.0 - luma(c) * 0.5);\n"
+    "    }\n"
+    "    o_color = vec4(clamp(c, 0.0, 1.0), 1.0);\n"
     "}\n";
 /* The shadow pass only writes depth; cut-out (alpha tested) surfaces leave holes. */
 static const char *depth3_source =
@@ -890,9 +1508,14 @@ static void set_target(void) {
 }
 
 /* --- 3D vertex layout ---------------------------------------------------------------------- */
+static void lookup_sky(GLuint program, GLint *sky) {
+#define AP_SKY_LOOKUP(name) sky[S_##name] = glGetUniformLocation_(program, "u_" #name);
+    AP_SKY_UNIFORMS(AP_SKY_LOOKUP)
+}
 static void lookup_uniforms(Program3 *p) {
 #define AP_UNIFORM_LOOKUP(name) p->u[U_##name] = glGetUniformLocation_(p->id, "u_" #name);
     AP_UNIFORMS(AP_UNIFORM_LOOKUP)
+    lookup_sky(p->id, p->sky);
 }
 /* Attributes 0 to 6 of Vertex3, from the bound array buffer, into the bound vertex array. */
 static void vertex3_layout(void) {
@@ -936,6 +1559,8 @@ static void audio_close(void);
 void ap_music_stop(void);
 static void build_font(void);
 static void model_release(struct Model *model);
+static void post_close(void);
+static void cloths_close(void);
 
 /* flags: 1 resizable, 2 fullscreen, 4 no vsync, 8 hidden (for tests and tools), 16 4x
    multisampling, 32 borderless. */
@@ -1012,9 +1637,9 @@ void ap_open(const char *title, long width, long height, long flags) {
     const char *fragment[] = {fragment2_header, fragment2_default, fragment2_main};
     A.program2 = program(vertex, 1, fragment, 3, log, sizeof log);
     const char *vertex3[] = {vertex3_source};
-    const char *fragment3[] = {fragment3_source};
+    const char *fragment3[] = {fragment3_head, sky_source, fragment3_body};
     const char *depth3[] = {depth3_source};
-    A.lit3.id = A.program2 ? program(vertex3, 1, fragment3, 1, log, sizeof log) : 0;
+    A.lit3.id = A.program2 ? program(vertex3, 1, fragment3, 3, log, sizeof log) : 0;
     A.depth3.id = A.lit3.id ? program(vertex3, 1, depth3, 1, log, sizeof log) : 0;
     if (!A.program2 || !A.lit3.id || !A.depth3.id) {
         fail("cannot build the built-in shaders: %s", log);
@@ -1070,6 +1695,8 @@ void ap_open(const char *title, long width, long height, long flags) {
     glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     A.shadow_strength = 0.75f;
+    A.shadow_soft = 1.5f;
+    A.sun_strength = 1;
 
     static const unsigned char white_pixel[4] = {255, 255, 255, 255};
     A.white = texture_create(white_pixel, 1, 1, false);
@@ -1132,6 +1759,8 @@ void ap_close(void) {
         glDeleteFramebuffers_(1, &A.shadow_fbo);
         glDeleteTextures_(1, &A.shadow_depth);
     }
+    post_close();
+    cloths_close();
     glDeleteTextures_(1, &A.joint_texture);
     glDeleteBuffers_(1, &A.instance_vbo);
     free(A.instance_data);
@@ -1150,6 +1779,7 @@ void ap_request_close(void) {
 }
 static void audio_update(void);
 void ap_screenshot(const char *path);
+void ap_shadow_end(void);
 static void to_logical(float px, float py, float *x, float *y) {
     /* Window points to the coordinates of the window's drawing area: the same thing, unless
        a virtual size letterboxes it. */
@@ -1222,13 +1852,12 @@ static void handle(const SDL_Event *e) {
     }
 }
 /* Shows what the frame drew and keeps the frame rate. */
+static void end3d(void);
 static void present(void) {
-    if (A.in3d) {
-        flush3();
-        A.in3d = false;
-        glDisable_(GL_DEPTH_TEST);
-        glDisable_(GL_CULL_FACE);
-    }
+    if (A.in3d && A.shadow_pass)
+        ap_shadow_end();
+    if (A.in3d)
+        end3d();
     flush();
     if (A.canvas) {
         A.canvas = 0;
@@ -1544,8 +2173,9 @@ void ap_clear(long r, long g, long b, long a) {
     flush();
     A.batch_count = 0;
     glDepthMask_(GL_TRUE);
-    glClearColor_(channel(r) / 255.0f, channel(g) / 255.0f, channel(b) / 255.0f,
-                  channel(a) / 255.0f);
+    A.clear_color[0] = channel(r) / 255.0f, A.clear_color[1] = channel(g) / 255.0f;
+    A.clear_color[2] = channel(b) / 255.0f, A.clear_color[3] = channel(a) / 255.0f;
+    glClearColor_(A.clear_color[0], A.clear_color[1], A.clear_color[2], A.clear_color[3]);
     glClear_(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
 /* Blend modes: 0 alpha, 1 additive, 2 multiply, 3 premultiplied alpha. */
@@ -2310,6 +2940,8 @@ double ap_text_height(long id, const char *text, double size) {
 }
 
 /* --- 3D ------------------------------------------------------------------------------------ */
+static bool post_active(void);
+static void sky_upload(const GLint *location);
 /* What one 3D draw call needs besides its vertices. */
 typedef struct {
     const float *model; /* the model matrix; for instanced draws, what applies before each
@@ -2371,6 +3003,9 @@ static void upload3(const Draw3 *d) {
     }
     glActiveTexture_(GL_TEXTURE6);
     glBindTexture_(GL_TEXTURE_2D, A.joint_texture);
+    static const float still[3] = {0, 0, 0}, dry[4] = {0, 0, 0, 0};
+    glUniform1f_(u[U_time], (float)A.time);
+    glUniform3fv_(u[U_sway], 1, m ? m->sway : still);
     if (A.shadow_pass) {
         glActiveTexture_(GL_TEXTURE0);
         return;
@@ -2393,6 +3028,13 @@ static void upload3(const Draw3 *d) {
     }
     glUniform1i_(u[U_lit], d->lit && A.lighting && !(m && m->unlit));
     glUniform1i_(u[U_pbr], m != NULL);
+    glUniform1i_(u[U_hdr], post_active());
+    glUniform1f_(u[U_mark], A.mark);
+    glDisablei_(GL_BLEND, 1); /* the surface info is replaced, never blended */
+    glUniform4fv_(u[U_water], 1, m ? m->water : dry);
+    glUniform1f_(u[U_shadow_soft], A.shadow_soft);
+    glUniform1f_(u[U_sun_strength], A.sun_strength);
+    sky_upload(p->sky);
     if (m) {
         glUniform1f_(u[U_metallic], m->metallic);
         glUniform1f_(u[U_roughness], m->roughness);
@@ -2436,11 +3078,13 @@ static void flush3(void) {
     Draw3 draw = {identity, A.batch3_texture ? A.batch3_texture : white(), no_tint, false, false,
                   false, NULL};
     upload3(&draw); /* batched vertices are already in world space */
+    glColorMaski_(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE); /* lines and sprites leave it */
     glBindVertexArray_(A.vao3);
     glBindBuffer_(GL_ARRAY_BUFFER, A.vbo3);
     glBufferData_(GL_ARRAY_BUFFER, AP_BATCH_VERTICES * sizeof(Vertex3), NULL, GL_STREAM_DRAW);
     glBufferSubData_(GL_ARRAY_BUFFER, 0, A.batch3_count * sizeof(Vertex3), A.batch3);
     glDrawArrays_(A.batch3_mode, 0, A.batch3_count);
+    glColorMaski_(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     A.batch3_count = 0;
 }
 static Vertex3 *reserve3(GLenum mode, GLuint texture, int count) {
@@ -2454,6 +3098,8 @@ static Vertex3 *reserve3(GLenum mode, GLuint texture, int count) {
     A.batch3_count += count;
     return out;
 }
+static void post_begin(void);
+static void post_finish(void);
 /* Enters 3D drawing with a camera. A positive `fov` (degrees, vertical) is a perspective
    view; zero or less is an orthographic view `-fov` units tall. Ends with ap_end3d. */
 void ap_begin3d(double eye_x, double eye_y, double eye_z, double target_x, double target_y,
@@ -2492,16 +3138,22 @@ void ap_begin3d(double eye_x, double eye_y, double eye_z, double target_x, doubl
     glEnable_(GL_CULL_FACE);
     glCullFace_(GL_BACK);
     A.culling = A.depth_writing = true;
+    post_begin();
     glPolygonMode_(GL_FRONT_AND_BACK, A.wireframe ? GL_LINE : GL_FILL);
 }
-void ap_end3d(void) {
-    if (!A.open || !A.in3d || A.shadow_pass)
-        return;
+/* Leaves 3D drawing: with effects on, this is where they run and land on the target. */
+static void end3d(void) {
     flush3();
     A.in3d = false;
     glDisable_(GL_DEPTH_TEST);
     glDisable_(GL_CULL_FACE);
     glPolygonMode_(GL_FRONT_AND_BACK, GL_FILL);
+    post_finish();
+}
+void ap_end3d(void) {
+    if (!A.open || !A.in3d || A.shadow_pass)
+        return;
+    end3d();
 }
 static bool in3d(void) {
     if (!ready())
@@ -3073,6 +3725,23 @@ void ap_material_options(long id, long options) {
     m->blend = options & 2;
     m->unlit = options & 4;
 }
+/* Wind: vertices sway `amount` units at `speed`; `anchored` sways more the higher a vertex is
+   above the mesh's origin (grass, plants on the ground), otherwise all alike (leaves). */
+void ap_material_sway(long id, double amount, double speed, bool anchored) {
+    Material *m = material_of(id);
+    if (!m)
+        return;
+    m->sway[0] = (float)amount, m->sway[1] = (float)speed, m->sway[2] = anchored ? 1.0f : 0.0f;
+}
+/* Water: waves of `strength` (how much they bend the light) and `size` (units), moving at
+   `speed`; it reflects the sky, more at a glancing angle. */
+void ap_material_water(long id, bool on, double strength, double size, double speed) {
+    Material *m = material_of(id);
+    if (!m)
+        return;
+    m->water[0] = on ? 1.0f : 0.0f, m->water[1] = (float)strength;
+    m->water[2] = (float)size, m->water[3] = (float)speed;
+}
 void ap_material_free(long id) {
     Material *m = material_of(id);
     if (!m)
@@ -3206,6 +3875,1087 @@ bool ap_shadow_casting(void) {
     return A.shadow_pass;
 }
 
+/* --- Sky ----------------------------------------------------------------------------------- */
+/* What ap_sky takes, in order: on (0 or 1), the zenith, horizon, and ground colors, the glow
+   around the sun, the direction toward the sun, the sun's color times its brightness and its
+   size in degrees, the same for the moon (opposite the sun), clouds (coverage, opacity, size,
+   speed), their shape (layer curve, softness, detail octaves, unused), their color, stars, and
+   how strongly the sky lights the world. Colors are linear. */
+enum {
+    SKY_ON,
+    SKY_ZENITH = 1,
+    SKY_HORIZON = 4,
+    SKY_GROUND = 7,
+    SKY_GLOW = 10,
+    SKY_SUN_DIR = 13,
+    SKY_SUN = 16,
+    SKY_MOON = 20,
+    SKY_CLOUDS = 24,
+    SKY_CLOUD_SHAPE = 28,
+    SKY_CLOUD_COLOR = 32,
+    SKY_STARS = 35,
+    SKY_AMBIENT = 36,
+    SKY_COUNT = 37
+};
+static float sky_values[SKY_COUNT];
+void ap_sky(const double *values, long count) {
+    if (!values)
+        return;
+    for (long i = 0; i < count && i < SKY_COUNT; i++)
+        sky_values[i] = (float)values[i];
+    float *d = sky_values + SKY_SUN_DIR;
+    v3_normalize(d);
+}
+bool ap_sky_on(void) {
+    return sky_values[SKY_ON] > 0.5f;
+}
+static void sky_upload(const GLint *location) {
+    const float *v = sky_values;
+    bool on = v[SKY_ON] > 0.5f;
+    glUniform1i_(location[S_sky], on);
+    if (!on)
+        return;
+    glUniform3fv_(location[S_sky_zenith], 1, v + SKY_ZENITH);
+    glUniform3fv_(location[S_sky_horizon], 1, v + SKY_HORIZON);
+    glUniform3fv_(location[S_sky_ground], 1, v + SKY_GROUND);
+    glUniform3fv_(location[S_sky_glow], 1, v + SKY_GLOW);
+    glUniform3fv_(location[S_sky_sun_dir], 1, v + SKY_SUN_DIR);
+    glUniform4fv_(location[S_sky_sun], 1, v + SKY_SUN);
+    glUniform4fv_(location[S_sky_moon], 1, v + SKY_MOON);
+    glUniform4fv_(location[S_sky_clouds], 1, v + SKY_CLOUDS);
+    glUniform4fv_(location[S_sky_cloud_shape], 1, v + SKY_CLOUD_SHAPE);
+    glUniform3fv_(location[S_sky_cloud_color], 1, v + SKY_CLOUD_COLOR);
+    glUniform1f_(location[S_sky_stars], v[SKY_STARS]);
+    glUniform1f_(location[S_sky_ambient], v[SKY_AMBIENT]);
+}
+
+/* --- Effects --------------------------------------------------------------------------------- */
+/* With effects on, 3D drawing goes into a floating-point picture of the light (with a depth
+   texture), and end_3d makes the screen's picture from it: ambient occlusion, volumetric
+   light, sun rays, haze, depth of field, bloom, exposure and a tone curve, grading, smoothed
+   edges, and the touches of a lens. What ap_effects takes, in order: */
+enum {
+    FX_ON,
+    FX_EXPOSURE,
+    FX_TONEMAP,
+    FX_CONTRAST,
+    FX_SATURATION,
+    FX_VIBRANCE,
+    FX_WARMTH,
+    FX_SHADOW_TINT, /* 3 */
+    FX_HIGHLIGHT_TINT = FX_SHADOW_TINT + 3, /* 3 */
+    FX_SPLIT = FX_HIGHLIGHT_TINT + 3,
+    FX_BLOOM,
+    FX_BLOOM_THRESHOLD,
+    FX_BLOOM_SPREAD,
+    FX_RAYS,
+    FX_RAYS_LENGTH,
+    FX_RAYS_DECAY,
+    FX_VOLUME,
+    FX_VOLUME_DENSITY,
+    FX_VOLUME_FAR,
+    FX_VOLUME_SCATTER,
+    FX_VOLUME_FALLOFF,
+    FX_VOLUME_BASE,
+    FX_VOLUME_STEPS,
+    FX_AO,
+    FX_AO_RADIUS,
+    FX_HAZE,
+    FX_HAZE_FALLOFF,
+    FX_HAZE_BASE,
+    FX_HAZE_COLOR, /* 3, or a negative red to take it from the sky */
+    FX_DOF = FX_HAZE_COLOR + 3,
+    FX_FOCUS,
+    FX_FOCUS_RANGE,
+    FX_VIGNETTE,
+    FX_GRAIN,
+    FX_ABERRATION,
+    FX_SHARPEN,
+    FX_FXAA,
+    FX_AUTO_EXPOSURE,
+    FX_ADAPTATION,
+    FX_COUNT
+};
+typedef struct {
+    GLuint fbo, texture;
+    int width, height;
+} Target;
+#define AP_BLOOM_LEVELS 6
+static struct {
+    float fx[FX_COUNT];
+    bool built, failed, active;
+    int width, height;
+    Target scene, hdr[2], ao, volume, rays[2], ldr, bloom[AP_BLOOM_LEVELS];
+    Target adapted[2]; /* the eye's exposure (1x1), this frame's and last frame's */
+    int adapted_index;
+    GLuint depth; /* the scene's depth, sampled by the effects */
+    /* What 3D drawing tells passes about each pixel's surface: its mark * 4 + metalness (0 to 3),
+       its normal (octahedral), and its roughness. */
+    GLuint info;
+    /* With capture on, end_3d leaves the picture of the light, its depth, and the surface info
+       for passes (ap_pass_run) instead of making the screen's picture from them. */
+    bool capture, captured;
+    float view[16], projection[16], near, far;
+    float current_viewproj[16], current_eye[3], previous_viewproj[16], previous_eye[3];
+    long matrix_frame;
+    bool perspective;
+    int bloom_levels;
+    GLuint vao;
+    GLuint sky, ssao, volume_program, rays_mask, rays_program, combine, dof, down, up, tone, final,
+        adapt;
+    GLint sky_locations[S_COUNT], combine_sky[S_COUNT];
+    float inverse[16]; /* of the camera's view and projection */
+} P;
+
+static bool post_active(void) {
+    return P.active;
+}
+void ap_effects(const double *values, long count) {
+    if (!values)
+        return;
+    for (long i = 0; i < count && i < FX_COUNT; i++)
+        P.fx[i] = (float)values[i];
+}
+bool ap_effects_on(void) {
+    return P.fx[FX_ON] > 0.5f || P.capture;
+}
+/* Builds the programs of the sky and the effects the first time they are needed. */
+static GLuint post_program(const char *main_part, bool with_sky, char *log, int log_size) {
+    const char *vertex[] = {fullscreen_source};
+    const char *fragment[] = {post_head, tonemap_source, with_sky ? sky_source : "", main_part};
+    return program(vertex, 1, fragment, 4, log, log_size);
+}
+static bool post_build(void) {
+    if (P.built)
+        return true;
+    if (P.failed)
+        return false;
+    char log[1024] = "";
+    GLuint *programs[] = {&P.sky,  &P.ssao, &P.volume_program, &P.rays_mask, &P.rays_program, &P.combine,
+                          &P.dof,  &P.down, &P.up,             &P.tone,      &P.final,        &P.adapt};
+    const char *sources[] = {sky_main,        ssao_source,     volume_source, rays_mask_source,
+                             rays_source,     combine_source,  dof_source,    bloom_down_source,
+                             bloom_up_source, tone_source,     final_source,  adapt_source};
+    for (int i = 0; i < 12; i++) {
+        bool with_sky = programs[i] == &P.sky || programs[i] == &P.combine;
+        *programs[i] = post_program(sources[i], with_sky, log, sizeof log);
+        if (!*programs[i]) {
+            P.failed = true;
+            fail("cannot build the effects' shaders: %s", log);
+            return false;
+        }
+    }
+    lookup_sky(P.sky, P.sky_locations);
+    lookup_sky(P.combine, P.combine_sky);
+    glGenVertexArrays_(1, &P.vao);
+    P.built = true;
+    return true;
+}
+static void target_free(Target *t) {
+    if (t->fbo)
+        glDeleteFramebuffers_(1, &t->fbo);
+    if (t->texture)
+        glDeleteTextures_(1, &t->texture);
+    memset(t, 0, sizeof *t);
+}
+static void target_make(Target *t, int width, int height, GLint format, GLenum type) {
+    target_free(t);
+    t->width = width > 1 ? width : 1;
+    t->height = height > 1 ? height : 1;
+    glGenTextures_(1, &t->texture);
+    glBindTexture_(GL_TEXTURE_2D, t->texture);
+    glTexImage2D_(GL_TEXTURE_2D, 0, format, t->width, t->height, 0, GL_RGBA, type, NULL);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F /* GL_CLAMP_TO_EDGE */);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
+    glGenFramebuffers_(1, &t->fbo);
+    glBindFramebuffer_(GL_FRAMEBUFFER, t->fbo);
+    glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->texture, 0);
+}
+static void post_release(void) {
+    Target *all[] = {&P.scene, &P.hdr[0], &P.hdr[1], &P.ao, &P.volume, &P.rays[0], &P.rays[1], &P.ldr};
+    for (int i = 0; i < 8; i++)
+        target_free(all[i]);
+    for (int i = 0; i < AP_BLOOM_LEVELS; i++)
+        target_free(&P.bloom[i]);
+    target_free(&P.adapted[0]);
+    target_free(&P.adapted[1]);
+    if (P.depth)
+        glDeleteTextures_(1, &P.depth);
+    P.depth = 0;
+    if (P.info)
+        glDeleteTextures_(1, &P.info);
+    P.info = 0;
+    P.captured = false;
+    P.width = P.height = 0;
+}
+#define AP_RGBA16F 0x881A
+#define AP_HALF_FLOAT 0x140B
+#define AP_RGBA8 0x8058
+/* The pictures the effects work in, the size of the target's drawing area. */
+static bool post_targets(int width, int height) {
+    if (P.width == width && P.height == height)
+        return true;
+    post_release();
+    P.width = width, P.height = height;
+    int hw = (width + 1) / 2, hh = (height + 1) / 2;
+    target_make(&P.scene, width, height, AP_RGBA16F, AP_HALF_FLOAT);
+    glGenTextures_(1, &P.depth);
+    glBindTexture_(GL_TEXTURE_2D, P.depth);
+    glTexImage2D_(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, width, height, 0, GL_DEPTH_COMPONENT,
+                  GL_UNSIGNED_INT, NULL);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
+    glGenTextures_(1, &P.info);
+    glBindTexture_(GL_TEXTURE_2D, P.info);
+    glTexImage2D_(GL_TEXTURE_2D, 0, AP_RGBA16F, width, height, 0, GL_RGBA, AP_HALF_FLOAT, NULL);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
+    glBindFramebuffer_(GL_FRAMEBUFFER, P.scene.fbo);
+    glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, P.depth, 0);
+    glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + 1, GL_TEXTURE_2D, P.info, 0);
+    static const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1};
+    glDrawBuffers_(2, both);
+    bool complete = glCheckFramebufferStatus_(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    target_make(&P.hdr[0], width, height, AP_RGBA16F, AP_HALF_FLOAT);
+    target_make(&P.hdr[1], width, height, AP_RGBA16F, AP_HALF_FLOAT);
+    target_make(&P.ldr, width, height, AP_RGBA8, GL_UNSIGNED_BYTE);
+    target_make(&P.ao, hw, hh, AP_RGBA8, GL_UNSIGNED_BYTE);
+    target_make(&P.volume, hw, hh, AP_RGBA16F, AP_HALF_FLOAT);
+    target_make(&P.rays[0], hw, hh, AP_RGBA16F, AP_HALF_FLOAT);
+    target_make(&P.rays[1], hw, hh, AP_RGBA16F, AP_HALF_FLOAT);
+    for (int i = 0; i < 2; i++) { /* starts unknown (0): the first frame takes its own */
+        target_make(&P.adapted[i], 1, 1, AP_RGBA16F, AP_HALF_FLOAT);
+        glClearColor_(0, 0, 0, 1);
+        glClear_(GL_COLOR_BUFFER_BIT);
+    }
+    P.bloom_levels = 0;
+    int w = hw, h = hh;
+    for (int i = 0; i < AP_BLOOM_LEVELS && w >= 4 && h >= 4; i++) {
+        target_make(&P.bloom[i], w, h, AP_RGBA16F, AP_HALF_FLOAT);
+        P.bloom_levels++;
+        w = (w + 1) / 2, h = (h + 1) / 2;
+    }
+    if (!complete) {
+        post_release();
+        fail("the graphics driver rejected the effects' %dx%d floating-point picture", width,
+             height);
+        return false;
+    }
+    return true;
+}
+static void bind_unit(int unit, GLuint texture) {
+    glActiveTexture_(GL_TEXTURE0 + unit);
+    glBindTexture_(GL_TEXTURE_2D, texture);
+}
+/* Starts a full-target pass into `out` (or the bound target when NULL) reading textures of
+   `texel_w` by `texel_h` texels. */
+static void pass(GLuint program, const Target *out, float texel_w, float texel_h,
+                 const float *params, int param_count) {
+    if (out) {
+        glBindFramebuffer_(GL_FRAMEBUFFER, out->fbo);
+        glViewport_(0, 0, out->width, out->height);
+    }
+    glUseProgram_(program);
+    static const char *samplers[] = {"u_color", "u_depth", "u_extra", "u_extra2", "u_rays",
+                                     "u_shadow_map"};
+    for (int i = 0; i < 6; i++)
+        glUniform1i_(glGetUniformLocation_(program, samplers[i]), i);
+    glUniformMatrix4fv_(glGetUniformLocation_(program, "u_inverse"), 1, GL_FALSE, P.inverse);
+    glUniformMatrix4fv_(glGetUniformLocation_(program, "u_viewproj"), 1, GL_FALSE, A.viewproj);
+    glUniformMatrix4fv_(glGetUniformLocation_(program, "u_light_viewproj"), 1, GL_FALSE,
+                        A.shadow_viewproj);
+    glUniform3fv_(glGetUniformLocation_(program, "u_eye"), 1, A.eye);
+    glUniform2f_(glGetUniformLocation_(program, "u_texel"), texel_w, texel_h);
+    glUniform1f_(glGetUniformLocation_(program, "u_time"), (float)A.time);
+    float direction[3] = {A.sun_direction[0], A.sun_direction[1], A.sun_direction[2]};
+    v3_normalize(direction);
+    glUniform3fv_(glGetUniformLocation_(program, "u_sun_direction"), 1, direction);
+    float light[3];
+    for (int i = 0; i < 3; i++)
+        light[i] = to_linear(A.sun_color[i]) * A.sun_strength;
+    glUniform3fv_(glGetUniformLocation_(program, "u_sun_light"), 1, light);
+    glUniform1i_(glGetUniformLocation_(program, "u_hdr"), 1);
+    if (params)
+        glUniform4fv_(glGetUniformLocation_(program, "u_params"), param_count, params);
+}
+static void pass_draw(void) {
+    glBindVertexArray_(P.vao);
+    glDrawArrays_(GL_TRIANGLES, 0, 3);
+}
+/* The sky behind everything, drawn first in 3D: into the effects' picture of the light, or
+   straight onto the target (toned there) without effects. */
+static void sky_draw(bool hdr) {
+    if (!ap_sky_on() || !post_build())
+        return;
+    glDisable_(GL_DEPTH_TEST);
+    glDepthMask_(GL_FALSE);
+    glDisable_(GL_BLEND);
+    glPolygonMode_(GL_FRONT_AND_BACK, GL_FILL);
+    pass(P.sky, NULL, 1.0f / A.view_w, 1.0f / A.view_h, NULL, 0);
+    glUniform1i_(glGetUniformLocation_(P.sky, "u_hdr"), hdr);
+    sky_upload(P.sky_locations);
+    pass_draw();
+    glBindVertexArray_(0);
+    glEnable_(GL_BLEND);
+    use_blend(A.blend);
+    glEnable_(GL_DEPTH_TEST);
+    glDepthMask_(GL_TRUE);
+}
+/* Called by begin_3d once the camera is set. */
+static void post_begin(void) {
+    if (!m4_invert(P.inverse, A.viewproj))
+        m4_identity(P.inverse);
+    P.active = false;
+    /* The camera of this frame and of the one before, for passes that look back (motion). */
+    long frame = (long)A.frames + 1;
+    if (P.matrix_frame != frame) {
+        bool first = P.matrix_frame == 0;
+        P.matrix_frame = frame;
+        memcpy(P.previous_viewproj, first ? A.viewproj : P.current_viewproj, sizeof P.current_viewproj);
+        memcpy(P.previous_eye, first ? A.eye : P.current_eye, sizeof P.current_eye);
+    }
+    memcpy(P.current_viewproj, A.viewproj, sizeof P.current_viewproj);
+    memcpy(P.current_eye, A.eye, sizeof P.current_eye);
+    memcpy(P.view, A.view, sizeof P.view);
+    memcpy(P.projection, A.proj3, sizeof P.projection);
+    P.perspective = A.proj3[11] != 0;
+    /* near and far from the projection */
+    if (P.perspective) {
+        P.near = A.proj3[14] / (A.proj3[10] - 1);
+        P.far = A.proj3[14] / (A.proj3[10] + 1);
+    } else {
+        P.near = (A.proj3[14] + 1) / A.proj3[10];
+        P.far = (A.proj3[14] - 1) / A.proj3[10];
+    }
+    if (ap_effects_on() && post_build() && post_targets(A.view_w, A.view_h)) {
+        P.active = true;
+        glBindFramebuffer_(GL_FRAMEBUFFER, P.scene.fbo);
+        glViewport_(0, 0, P.width, P.height);
+        glClearColor_(to_linear(A.clear_color[0]), to_linear(A.clear_color[1]),
+                      to_linear(A.clear_color[2]), 1);
+        glClear_(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        static const GLfloat nothing[4] = {0, 0, 0, 0};
+        glClearBufferfv_(GL_COLOR, 1, nothing);
+    }
+    sky_draw(P.active);
+}
+/* Called by end_3d: makes the screen's picture from the light and draws it on the target. */
+static void post_finish(void) {
+    if (!P.active)
+        return;
+    P.active = false;
+    if (P.capture) {
+        /* left for passes */
+        P.captured = true;
+        set_target();
+        glDepthMask_(GL_TRUE);
+        glEnable_(GL_BLEND);
+        use_blend(A.blend);
+        return;
+    }
+    const float *fx = P.fx;
+    float tw = 1.0f / P.width, th = 1.0f / P.height;
+    float hw = 1.0f / P.ao.width, hh = 1.0f / P.ao.height;
+    glDisable_(GL_BLEND);
+    glDisable_(GL_DEPTH_TEST);
+    glDisable_(GL_CULL_FACE);
+    glDepthMask_(GL_FALSE);
+    for (int i = 0; i < 6; i++)
+        bind_unit(i, white());
+    bind_unit(0, P.scene.texture);
+    bind_unit(1, P.depth);
+    bool shadowed = A.shadows && A.shadow_ready;
+    bind_unit(5, shadowed ? A.shadow_depth : 0);
+
+    bool ao = fx[FX_AO] > 0;
+    if (ao) {
+        float params[4] = {fmaxf(fx[FX_AO_RADIUS], 0.01f), 1.0f + fx[FX_AO], 0, 0};
+        pass(P.ssao, &P.ao, tw, th, params, 1);
+        pass_draw();
+    }
+    bool volume = fx[FX_VOLUME] > 0;
+    if (volume) {
+        int steps = (int)fx[FX_VOLUME_STEPS];
+        float params[8] = {fx[FX_VOLUME],
+                           fmaxf(fx[FX_VOLUME_DENSITY], 0),
+                           fmaxf(fx[FX_VOLUME_FAR], 0.1f),
+                           fminf(fmaxf(fx[FX_VOLUME_SCATTER], -0.95f), 0.95f),
+                           fmaxf(fx[FX_VOLUME_FALLOFF], 0),
+                           fx[FX_VOLUME_BASE],
+                           (float)(steps < 4 ? 4 : steps > 64 ? 64 : steps),
+                           shadowed ? 1.0f : 0.0f};
+        pass(P.volume_program, &P.volume, tw, th, params, 2);
+        pass_draw();
+    }
+    /* Rays need the sun in front of the camera, and fade as it leaves the view. */
+    bool rays = false;
+    float sun_uv[2] = {0, 0}, visible = 0;
+    if (fx[FX_RAYS] > 0) {
+        float d[3] = {A.sun_direction[0], A.sun_direction[1], A.sun_direction[2]};
+        v3_normalize(d);
+        float point[4] = {A.eye[0] - d[0] * 100, A.eye[1] - d[1] * 100, A.eye[2] - d[2] * 100, 1},
+              clip[4];
+        m4_transform(clip, A.viewproj, point);
+        if (clip[3] > 1e-4f) {
+            sun_uv[0] = clip[0] / clip[3] * 0.5f + 0.5f;
+            sun_uv[1] = clip[1] / clip[3] * 0.5f + 0.5f;
+            float outside = fmaxf(fabsf(sun_uv[0] - 0.5f), fabsf(sun_uv[1] - 0.5f)) - 0.5f;
+            visible = fminf(fmaxf(1 - outside / 0.6f, 0), 1);
+        }
+        rays = visible > 0;
+    }
+    if (rays) {
+        float mask[4] = {0, 0, 0, 24};
+        pass(P.rays_mask, &P.rays[0], tw, th, mask, 1);
+        pass_draw();
+        bind_unit(0, P.rays[0].texture);
+        float length = fminf(fmaxf(fx[FX_RAYS_LENGTH], 0.05f), 1.5f);
+        float decay = fminf(fmaxf(fx[FX_RAYS_DECAY], 0.8f), 1.0f);
+        float params[8] = {sun_uv[0], sun_uv[1], fx[FX_RAYS] * visible, decay, length, 0, 0, 0};
+        pass(P.rays_program, &P.rays[1], hw, hh, params, 2);
+        pass_draw();
+        bind_unit(0, P.scene.texture);
+    }
+    /* The scene with what was gathered. */
+    bind_unit(2, ao ? P.ao.texture : white());
+    bind_unit(3, volume ? P.volume.texture : white());
+    bind_unit(4, rays ? P.rays[1].texture : white());
+    bool sky_haze = fx[FX_HAZE_COLOR] < 0 && ap_sky_on();
+    float combine[12] = {ao ? fminf(fx[FX_AO], 1) : 0,
+                         fmaxf(fx[FX_HAZE], 0),
+                         fmaxf(fx[FX_HAZE_FALLOFF], 0),
+                         fx[FX_HAZE_BASE],
+                         fmaxf(fx[FX_HAZE_COLOR], 0),
+                         fmaxf(fx[FX_HAZE_COLOR + 1], 0),
+                         fmaxf(fx[FX_HAZE_COLOR + 2], 0),
+                         sky_haze ? 1.0f : 0.0f,
+                         volume ? 1.0f : 0.0f,
+                         rays ? 1.0f : 0.0f,
+                         0,
+                         0};
+    if (fx[FX_HAZE_COLOR] < 0 && !ap_sky_on())
+        for (int i = 0; i < 3; i++)
+            combine[4 + i] = to_linear(A.fog_color[i]);
+    pass(P.combine, &P.hdr[0], hw, hh, combine, 3);
+    sky_upload(P.combine_sky);
+    pass_draw();
+    int current = 0;
+    if (fx[FX_DOF] > 0) {
+        bind_unit(0, P.hdr[0].texture);
+        float params[4] = {fx[FX_DOF], fx[FX_FOCUS], fmaxf(fx[FX_FOCUS_RANGE], 0.01f), 0};
+        pass(P.dof, &P.hdr[1], tw, th, params, 1);
+        pass_draw();
+        current = 1;
+    }
+    /* Bloom: down the levels, then back up, adding each to the one above. */
+    bool bloom = fx[FX_BLOOM] > 0 && P.bloom_levels > 0;
+    if (bloom) {
+        for (int i = 0; i < P.bloom_levels; i++) {
+            const Target *from = i == 0 ? &P.hdr[current] : &P.bloom[i - 1];
+            bind_unit(0, from->texture);
+            float threshold = fmaxf(fx[FX_BLOOM_THRESHOLD], 0);
+            float params[4] = {threshold, fmaxf(threshold * 0.5f, 0.05f), i == 0 ? 1.0f : 0.0f, 0};
+            pass(P.down, &P.bloom[i], 1.0f / from->width, 1.0f / from->height, params, 1);
+            pass_draw();
+        }
+        glEnable_(GL_BLEND);
+        glBlendFuncSeparate_(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+        for (int i = P.bloom_levels - 1; i > 0; i--) {
+            bind_unit(0, P.bloom[i].texture);
+            float params[4] = {fmaxf(fx[FX_BLOOM_SPREAD], 0.1f), 0, 0, 0};
+            pass(P.up, &P.bloom[i - 1], 1.0f / P.bloom[i].width, 1.0f / P.bloom[i].height, params, 1);
+            pass_draw();
+        }
+        glDisable_(GL_BLEND);
+    }
+    /* The eye adapts to how bright the scene is. */
+    bool adapting = fx[FX_AUTO_EXPOSURE] > 0;
+    if (adapting) {
+        int next = 1 - P.adapted_index;
+        bind_unit(0, P.hdr[current].texture);
+        bind_unit(2, P.adapted[P.adapted_index].texture);
+        float params[4] = {fmaxf(fx[FX_ADAPTATION], 0.01f), (float)A.delta, 0.5f, 4.0f};
+        pass(P.adapt, &P.adapted[next], tw, th, params, 1);
+        pass_draw();
+        P.adapted_index = next;
+    }
+    /* Light to color. */
+    bind_unit(0, P.hdr[current].texture);
+    bind_unit(2, bloom ? P.bloom[0].texture : white());
+    bind_unit(3, adapting ? P.adapted[P.adapted_index].texture : white());
+    float tone[16] = {fmaxf(fx[FX_EXPOSURE], 0),
+                      bloom ? fx[FX_BLOOM] : 0,
+                      fx[FX_TONEMAP],
+                      fx[FX_CONTRAST],
+                      fx[FX_SATURATION],
+                      fx[FX_VIBRANCE],
+                      fx[FX_WARMTH],
+                      fx[FX_SPLIT],
+                      fx[FX_SHADOW_TINT],
+                      fx[FX_SHADOW_TINT + 1],
+                      fx[FX_SHADOW_TINT + 2],
+                      adapting ? fminf(fx[FX_AUTO_EXPOSURE], 1) : 0,
+                      fx[FX_HIGHLIGHT_TINT],
+                      fx[FX_HIGHLIGHT_TINT + 1],
+                      fx[FX_HIGHLIGHT_TINT + 2],
+                      0};
+    pass(P.tone, &P.ldr, tw, th, tone, 4);
+    pass_draw();
+    /* Onto the target. */
+    set_target();
+    bind_unit(0, P.ldr.texture);
+    float last[8] = {fx[FX_FXAA], fx[FX_VIGNETTE], fx[FX_GRAIN], fx[FX_ABERRATION], fx[FX_SHARPEN],
+                     0, 0, 0};
+    pass(P.final, NULL, tw, th, last, 2);
+    pass_draw();
+    glBindVertexArray_(0);
+    for (int i = 5; i >= 0; i--)
+        bind_unit(i, 0);
+    glDepthMask_(GL_TRUE);
+    glEnable_(GL_BLEND);
+    use_blend(A.blend);
+}
+static void passes_close(void);
+static void post_close(void) {
+    passes_close();
+    post_release();
+    GLuint programs[] = {P.sky,  P.ssao, P.volume_program, P.rays_mask, P.rays_program, P.combine,
+                         P.dof,  P.down, P.up,             P.tone,      P.final,        P.adapt};
+    for (int i = 0; i < 12; i++)
+        if (programs[i])
+            glDeleteProgram_(programs[i]);
+    if (P.vao)
+        glDeleteVertexArrays_(1, &P.vao);
+    memset(&P, 0, sizeof P);
+    memset(sky_values, 0, sizeof sky_values);
+}
+/* A placement matrix, column-major, as vecmath's Mat4 holds it. */
+typedef struct {
+    double m[16];
+} ApMatrix;
+static void matrix_floats(float *out, const ApMatrix *m) {
+    for (int i = 0; i < 16; i++)
+        out[i] = (float)m->m[i];
+}
+
+/* --- Buffers and passes: post-processing written by the program ---------------------------- */
+/* With capture on (ap_capture), 3D drawing lands in a picture of the light, a depth texture,
+   and the surface info, and end_3d leaves them there. Passes are full-target triangles running
+   a fragment program that defines `vec4 pass(vec2 uv)`; they read the captured scene and up to
+   eight inputs (buffers, textures), and write into a buffer or onto the current target. Vernier
+   is built on these. */
+#define AP_MAX_BUFFERS 128
+#define AP_MAX_PASSES 128
+#define AP_PASS_INPUTS 8
+enum { INPUT_NONE, INPUT_BUFFER, INPUT_TEXTURE, INPUT_SCENE, INPUT_DEPTH, INPUT_INFO };
+static struct {
+    bool used, mipmaps;
+    int format;
+    bool linear;
+    Target target;
+} buffers[AP_MAX_BUFFERS];
+static struct {
+    bool used;
+    GLuint program;
+    GLint sky[S_COUNT];
+    int input_kind[AP_PASS_INPUTS];
+    long input_id[AP_PASS_INPUTS];
+} passes[AP_MAX_PASSES];
+
+void ap_capture(bool on) {
+    P.capture = on;
+}
+bool ap_capturing(void) {
+    return P.capture;
+}
+/* Whether the scene was captured since the window opened (and is the current size). */
+bool ap_captured(void) {
+    return P.captured && P.width > 0;
+}
+long ap_scene_width(void) {
+    return P.width;
+}
+long ap_scene_height(void) {
+    return P.height;
+}
+/* What 3D drawing marks its surfaces with from now on (0 to 255; 0 is unmarked). */
+void ap_mark(long id) {
+    if (A.in3d)
+        flush3();
+    A.mark = (float)(id < 0 ? 0 : id > 255 ? 255 : id);
+}
+long ap_current_mark(void) {
+    return (long)A.mark;
+}
+
+static bool buffer_ok(long id) {
+    return id > 0 && id < AP_MAX_BUFFERS && buffers[id].used;
+}
+static void buffer_build(long id, int width, int height) {
+    Target *t = &buffers[id].target;
+    static const GLint formats[3] = {AP_RGBA8, AP_RGBA16F, 0x8814 /* GL_RGBA32F */};
+    static const GLenum types[3] = {GL_UNSIGNED_BYTE, AP_HALF_FLOAT, GL_FLOAT};
+    int f = buffers[id].format;
+    target_make(t, width, height, formats[f], types[f]);
+    GLint filter = buffers[id].linear ? GL_LINEAR : GL_NEAREST;
+    glBindTexture_(GL_TEXTURE_2D, t->texture);
+    if (buffers[id].mipmaps) {
+        glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                         buffers[id].linear ? 0x2703 /* LINEAR_MIPMAP_LINEAR */
+                                            : 0x2700 /* NEAREST_MIPMAP_NEAREST */);
+        glGenerateMipmap_(GL_TEXTURE_2D);
+    } else
+        glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    glClearColor_(0, 0, 0, 0);
+    glClear_(GL_COLOR_BUFFER_BIT);
+    glBindTexture_(GL_TEXTURE_2D, 0);
+}
+/* A picture passes write and read: format 0 is 8 bits a channel, 1 half floats (light
+   brighter than white), 2 full floats. */
+long ap_buffer_create(long width, long height, long format, bool linear, bool mipmaps) {
+    if (!ready())
+        return 0;
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+        fail("buffer size must be between 1 and 16384");
+        return 0;
+    }
+    long slot = 0;
+    for (long i = 1; i < AP_MAX_BUFFERS && !slot; i++)
+        if (!buffers[i].used)
+            slot = i;
+    if (!slot) {
+        fail("too many buffers (%d)", AP_MAX_BUFFERS - 1);
+        return 0;
+    }
+    flush();
+    buffers[slot].used = true;
+    buffers[slot].format = format < 0 ? 0 : format > 2 ? 2 : (int)format;
+    buffers[slot].linear = linear;
+    buffers[slot].mipmaps = mipmaps;
+    buffer_build(slot, (int)width, (int)height);
+    bool complete = glCheckFramebufferStatus_(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    set_target();
+    if (!complete) {
+        fail("the graphics driver rejected a %ldx%ld buffer", width, height);
+        target_free(&buffers[slot].target);
+        buffers[slot].used = false;
+        return 0;
+    }
+    return slot;
+}
+/* Changes a buffer's size (its contents are cleared). */
+void ap_buffer_resize(long id, long width, long height) {
+    if (!buffer_ok(id) || width <= 0 || height <= 0)
+        return;
+    Target *t = &buffers[id].target;
+    if (t->width == width && t->height == height)
+        return;
+    flush();
+    buffer_build(id, (int)width, (int)height);
+    set_target();
+}
+long ap_buffer_width(long id) {
+    return buffer_ok(id) ? buffers[id].target.width : 0;
+}
+long ap_buffer_height(long id) {
+    return buffer_ok(id) ? buffers[id].target.height : 0;
+}
+void ap_buffer_clear(long id, double r, double g, double b, double a) {
+    if (!buffer_ok(id))
+        return;
+    flush();
+    glBindFramebuffer_(GL_FRAMEBUFFER, buffers[id].target.fbo);
+    glClearColor_((float)r, (float)g, (float)b, (float)a);
+    glClear_(GL_COLOR_BUFFER_BIT);
+    set_target();
+}
+/* Makes the smaller versions of a mipmapped buffer from what was written to it. */
+void ap_buffer_mipmaps(long id) {
+    if (!buffer_ok(id) || !buffers[id].mipmaps)
+        return;
+    glBindTexture_(GL_TEXTURE_2D, buffers[id].target.texture);
+    glGenerateMipmap_(GL_TEXTURE_2D);
+    glBindTexture_(GL_TEXTURE_2D, 0);
+}
+/* One channel (0 to 3) of a texel, read back from the graphics card (slow: for tests, and for
+   small results such as a 1x1 buffer). */
+double ap_buffer_pixel(long id, long x, long y, long channel) {
+    if (!buffer_ok(id))
+        return 0;
+    Target *t = &buffers[id].target;
+    if (x < 0 || y < 0 || x >= t->width || y >= t->height)
+        return 0;
+    flush();
+    float texel[4] = {0, 0, 0, 0};
+    glBindFramebuffer_(GL_FRAMEBUFFER, t->fbo);
+    glReadPixels_((GLint)x, (GLint)y, 1, 1, GL_RGBA, GL_FLOAT, texel);
+    set_target();
+    return texel[channel < 0 ? 0 : channel > 3 ? 3 : channel];
+}
+void ap_buffer_free(long id) {
+    if (!buffer_ok(id))
+        return;
+    target_free(&buffers[id].target);
+    memset(&buffers[id], 0, sizeof buffers[id]);
+    for (int p = 0; p < AP_MAX_PASSES; p++)
+        for (int i = 0; i < AP_PASS_INPUTS; i++)
+            if (passes[p].input_kind[i] == INPUT_BUFFER && passes[p].input_id[i] == id)
+                passes[p].input_kind[i] = INPUT_NONE;
+}
+
+/* What every pass has: the captured scene, the camera, the sun, the sky, and helpers. */
+static const char *pass_head =
+    "#version 330 core\n"
+    "in vec2 v_uv;\n"
+    "layout(location = 0) out vec4 o_color;\n"
+    "uniform sampler2D u_scene;\n"
+    "uniform sampler2D u_depth;\n"
+    "uniform sampler2D u_info;\n"
+    "uniform sampler2DShadow u_shadow_map;\n"
+    "uniform sampler2D u_input0, u_input1, u_input2, u_input3, u_input4, u_input5, u_input6, u_input7;\n"
+    "uniform vec2 u_resolution;\n"
+    "uniform vec2 u_texel;\n"
+    "uniform vec2 u_scene_size;\n"
+    "uniform vec2 u_scene_texel;\n"
+    "uniform float u_time;\n"
+    "uniform float u_delta;\n"
+    "uniform int u_frame;\n"
+    "uniform mat4 u_inverse;\n"
+    "uniform mat4 u_viewproj;\n"
+    "uniform mat4 u_previous_viewproj;\n"
+    "uniform mat4 u_view;\n"
+    "uniform mat4 u_projection;\n"
+    "uniform mat4 u_light_viewproj;\n"
+    "uniform vec3 u_eye;\n"
+    "uniform vec3 u_previous_eye;\n"
+    "uniform float u_near;\n"
+    "uniform float u_far;\n"
+    "uniform int u_perspective;\n"
+    "uniform vec3 u_toward_sun;\n"
+    "uniform vec3 u_sun_light;\n"
+    "uniform vec3 u_ambient_light;\n"
+    "uniform int u_shadows;\n"
+    "uniform vec2 u_shadow_texel;\n"
+    "uniform vec3 u_fog_light;\n";
+static const char *pass_helpers =
+    "const float PI = 3.14159265359;\n"
+    "float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }\n"
+    "float ign(vec2 pixel) { return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715)))); }\n"
+    "float hash12(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }\n"
+    "vec2 hash22(vec2 p) { vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33); return fract((q.xx + q.yz) * q.zy); }\n"
+    "float depth_at(vec2 uv) { return texture(u_depth, uv).r; }\n"
+    "bool sky_at(vec2 uv) { return texture(u_depth, uv).r >= 1.0; }\n"
+    "vec3 world_at(vec2 uv, float depth) {\n"
+    "    vec4 p = u_inverse * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);\n"
+    "    return p.xyz / p.w;\n"
+    "}\n"
+    "vec3 world_at(vec2 uv) { return world_at(uv, depth_at(uv)); }\n"
+    "vec3 ray_at(vec2 uv) { return normalize(world_at(uv, 1.0) - world_at(uv, 0.0)); }\n"
+    "/* Distance along the view direction (not to the eye), for a depth texel. */\n"
+    "float linear_depth(float depth) {\n"
+    "    float z = depth * 2.0 - 1.0;\n"
+    "    if (u_perspective != 0) return 2.0 * u_near * u_far / (u_far + u_near - z * (u_far - u_near));\n"
+    "    return u_near + depth * (u_far - u_near);\n"
+    "}\n"
+    "float view_depth(vec2 uv) { return linear_depth(depth_at(uv)); }\n"
+    "/* Distance from the eye to what the pixel shows (the far plane for sky). */\n"
+    "float distance_at(vec2 uv) {\n"
+    "    float d = depth_at(uv);\n"
+    "    if (d >= 1.0) return u_far;\n"
+    "    return length(world_at(uv, d) - u_eye);\n"
+    "}\n"
+    "vec4 info_at(vec2 uv) { return texture(u_info, uv); }\n"
+    "vec3 normal_at(vec2 uv) {\n"
+    "    vec2 e = texture(u_info, uv).yz;\n"
+    "    if (dot(e, e) == 0.0 && sky_at(uv)) return -ray_at(uv);\n"
+    "    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));\n"
+    "    float t = max(-n.z, 0.0);\n"
+    "    n.x += n.x >= 0.0 ? -t : t;\n"
+    "    n.y += n.y >= 0.0 ? -t : t;\n"
+    "    return normalize(n);\n"
+    "}\n"
+    "int mark_at(vec2 uv) { return int(texture(u_info, uv).x + 0.5) / 4; }\n"
+    "float metal_at(vec2 uv) { return float(int(texture(u_info, uv).x + 0.5) % 4) / 3.0; }\n"
+    "float rough_at(vec2 uv) { float r = texture(u_info, uv).w; return r > 0.0 ? r : 1.0; }\n"
+    "/* Where a world point appears: uv in xy, the depth texel's value in z (outside 0 to 1 when\n"
+    "   off screen or behind the eye). */\n"
+    "vec3 project(vec3 world) {\n"
+    "    vec4 c = u_viewproj * vec4(world, 1.0);\n"
+    "    if (c.w <= 1e-5) return vec3(-1.0);\n"
+    "    return c.xyz / c.w * 0.5 + 0.5;\n"
+    "}\n"
+    "/* Where the surface at uv was on the screen the frame before (the camera's motion). */\n"
+    "vec2 previous_uv(vec2 uv) {\n"
+    "    vec4 c = u_previous_viewproj * vec4(world_at(uv), 1.0);\n"
+    "    return c.w > 1e-5 ? c.xy / c.w * 0.5 + 0.5 : uv;\n"
+    "}\n"
+    "/* Sunlight reaching a world point, 0 to 1, through the shadow map. */\n"
+    "float sunlit_at(vec3 world) {\n"
+    "    if (u_shadows == 0) return 1.0;\n"
+    "    vec4 c = u_light_viewproj * vec4(world, 1.0);\n"
+    "    vec3 p = c.xyz / c.w * 0.5 + 0.5;\n"
+    "    if (p.x <= 0.0 || p.x >= 1.0 || p.y <= 0.0 || p.y >= 1.0 || p.z >= 1.0) return 1.0;\n"
+    "    return texture(u_shadow_map, vec3(p.xy, p.z - 0.001));\n"
+    "}\n"
+    "vec3 sky_at_direction(vec3 d, bool clouds, bool discs) { return u_sky != 0 ? sky_color(d, clouds, discs) : u_fog_light; }\n";
+static const char *pass_main = "\nvoid main() { o_color = pass(v_uv); }\n";
+
+static bool pass_ok(long id) {
+    return id > 0 && id < AP_MAX_PASSES && passes[id].used;
+}
+/* Builds a pass from GLSL defining `vec4 pass(vec2 uv)`; 0 (and an error) if it does not
+   compile. */
+long ap_pass_create(const char *source) {
+    if (!ready() || !post_build())
+        return 0;
+    long slot = 0;
+    for (long i = 1; i < AP_MAX_PASSES && !slot; i++)
+        if (!passes[i].used)
+            slot = i;
+    if (!slot) {
+        fail("too many passes (%d)", AP_MAX_PASSES - 1);
+        return 0;
+    }
+    char log[4096] = "";
+    const char *vertex[] = {fullscreen_source};
+    const char *fragment[] = {pass_head, sky_source, pass_helpers, source, pass_main};
+    GLuint built = program(vertex, 1, fragment, 5, log, sizeof log);
+    if (!built) {
+        fail("pass shader error: %s", log);
+        return 0;
+    }
+    memset(&passes[slot], 0, sizeof passes[slot]);
+    passes[slot].used = true;
+    passes[slot].program = built;
+    lookup_sky(built, passes[slot].sky);
+    return slot;
+}
+static GLint pass_uniform(long id, const char *name) {
+    if (!pass_ok(id))
+        return -1;
+    glUseProgram_(passes[id].program);
+    return glGetUniformLocation_(passes[id].program, name);
+}
+/* Sets a float, vec2, vec3, or vec4 uniform by its number of components. */
+void ap_pass_set(long id, const char *name, long components, double x, double y, double z,
+                 double w) {
+    GLint location = pass_uniform(id, name);
+    if (location < 0)
+        return;
+    if (components <= 1)
+        glUniform1f_(location, (float)x);
+    else if (components == 2)
+        glUniform2f_(location, (float)x, (float)y);
+    else if (components == 3)
+        glUniform3f_(location, (float)x, (float)y, (float)z);
+    else
+        glUniform4f_(location, (float)x, (float)y, (float)z, (float)w);
+}
+void ap_pass_set_int(long id, const char *name, long value) {
+    GLint location = pass_uniform(id, name);
+    if (location >= 0)
+        glUniform1i_(location, (GLint)value);
+}
+/* An array uniform of floats, vec2s, vec3s, or vec4s (`components` each) from `count` numbers. */
+void ap_pass_set_array(long id, const char *name, long components, const double *values,
+                       long count) {
+    GLint location = pass_uniform(id, name);
+    if (location < 0 || !values || count <= 0)
+        return;
+    if (components < 1)
+        components = 1;
+    if (components > 4)
+        components = 4;
+    long items = count / components;
+    if (items <= 0)
+        return;
+    float *f = malloc(sizeof(float) * (size_t)(items * components));
+    for (long i = 0; i < items * components; i++)
+        f[i] = (float)values[i];
+    if (components == 1)
+        glUniform1fv_(location, (GLsizei)items, f);
+    else if (components == 2)
+        glUniform2fv_(location, (GLsizei)items, f);
+    else if (components == 3)
+        glUniform3fv_(location, (GLsizei)items, f);
+    else
+        glUniform4fv_(location, (GLsizei)items, f);
+    free(f);
+}
+void ap_pass_set_matrix(long id, const char *name, ApMatrix value) {
+    GLint location = pass_uniform(id, name);
+    if (location < 0)
+        return;
+    float m[16];
+    matrix_floats(m, &value);
+    glUniformMatrix4fv_(location, 1, GL_FALSE, m);
+}
+/* What u_input<slot> reads: a buffer, a texture, the captured scene, its depth, or its
+   surface info (kinds 1 to 5; 0 is plain white). */
+void ap_pass_input(long id, long slot, long kind, long handle) {
+    if (!pass_ok(id) || slot < 0 || slot >= AP_PASS_INPUTS)
+        return;
+    passes[id].input_kind[slot] = (int)(kind < 0 || kind > INPUT_INFO ? INPUT_NONE : kind);
+    passes[id].input_id[slot] = handle;
+}
+static GLuint input_texture(int kind, long handle) {
+    switch (kind) {
+    case INPUT_BUFFER:
+        return buffer_ok(handle) ? buffers[handle].target.texture : white();
+    case INPUT_TEXTURE: {
+        Texture *t = texture_of(handle);
+        return t ? t->id : white();
+    }
+    case INPUT_SCENE:
+        return P.scene.texture ? P.scene.texture : white();
+    case INPUT_DEPTH:
+        return P.depth ? P.depth : white();
+    case INPUT_INFO:
+        return P.info ? P.info : white();
+    }
+    return white();
+}
+/* Runs a pass over all of a buffer, or (with buffer 0) over the current target: blend 0
+   replaces what is there, 1 adds to it, 2 mixes by alpha, 3 multiplies. */
+void ap_pass_run(long id, long buffer, long blend) {
+    if (!ready())
+        return;
+    if (!pass_ok(id)) {
+        fail("running a pass that does not exist (or was freed)");
+        return;
+    }
+    if (A.in3d) {
+        fail("passes run outside 3D drawing: call ap.end_3d first");
+        return;
+    }
+    if (buffer != 0 && !buffer_ok(buffer)) {
+        fail("a pass writing to a buffer that does not exist (or was freed)");
+        return;
+    }
+    for (int i = 0; i < AP_PASS_INPUTS; i++)
+        if (buffer && passes[id].input_kind[i] == INPUT_BUFFER && passes[id].input_id[i] == buffer) {
+            fail("a pass cannot read the buffer it writes to; use two buffers in turn");
+            return;
+        }
+    flush();
+    float out_w, out_h;
+    if (buffer) {
+        Target *t = &buffers[buffer].target;
+        glBindFramebuffer_(GL_FRAMEBUFFER, t->fbo);
+        glViewport_(0, 0, t->width, t->height);
+        out_w = (float)t->width, out_h = (float)t->height;
+    } else {
+        set_target();
+        out_w = (float)A.view_w, out_h = (float)A.view_h;
+    }
+    glDisable_(GL_DEPTH_TEST);
+    glDisable_(GL_CULL_FACE);
+    glDepthMask_(GL_FALSE);
+    glPolygonMode_(GL_FRONT_AND_BACK, GL_FILL);
+    if (blend == 0)
+        glDisable_(GL_BLEND);
+    else {
+        glEnable_(GL_BLEND);
+        if (blend == 1)
+            glBlendFuncSeparate_(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+        else if (blend == 3)
+            glBlendFuncSeparate_(GL_DST_COLOR, GL_ZERO, GL_DST_ALPHA, GL_ZERO);
+        else
+            glBlendFuncSeparate_(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
+                                 GL_ONE_MINUS_SRC_ALPHA);
+    }
+    GLuint program = passes[id].program;
+    glUseProgram_(program);
+#define AP_PASS_U(name) glGetUniformLocation_(program, name)
+    static const char *samplers[] = {"u_scene",  "u_depth",  "u_info",   "u_shadow_map",
+                                     "u_input0", "u_input1", "u_input2", "u_input3",
+                                     "u_input4", "u_input5", "u_input6", "u_input7"};
+    for (int i = 0; i < 12; i++)
+        glUniform1i_(AP_PASS_U(samplers[i]), i);
+    bind_unit(0, P.scene.texture ? P.scene.texture : white());
+    bind_unit(1, P.depth ? P.depth : white());
+    bind_unit(2, P.info ? P.info : white());
+    bool shadowed = A.shadows && A.shadow_ready;
+    bind_unit(3, shadowed ? A.shadow_depth : 0);
+    for (int i = 0; i < AP_PASS_INPUTS; i++)
+        bind_unit(4 + i, input_texture(passes[id].input_kind[i], passes[id].input_id[i]));
+    glUniform2f_(AP_PASS_U("u_resolution"), out_w, out_h);
+    glUniform2f_(AP_PASS_U("u_texel"), 1.0f / out_w, 1.0f / out_h);
+    float sw = P.width > 0 ? (float)P.width : out_w, sh = P.height > 0 ? (float)P.height : out_h;
+    glUniform2f_(AP_PASS_U("u_scene_size"), sw, sh);
+    glUniform2f_(AP_PASS_U("u_scene_texel"), 1.0f / sw, 1.0f / sh);
+    glUniform1f_(AP_PASS_U("u_time"), (float)A.time);
+    glUniform1f_(AP_PASS_U("u_delta"), (float)A.delta);
+    glUniform1i_(AP_PASS_U("u_frame"), (GLint)(A.frames & 0x7fffffff));
+    glUniformMatrix4fv_(AP_PASS_U("u_inverse"), 1, GL_FALSE, P.inverse);
+    glUniformMatrix4fv_(AP_PASS_U("u_viewproj"), 1, GL_FALSE, P.current_viewproj);
+    glUniformMatrix4fv_(AP_PASS_U("u_previous_viewproj"), 1, GL_FALSE, P.previous_viewproj);
+    glUniformMatrix4fv_(AP_PASS_U("u_view"), 1, GL_FALSE, P.view);
+    glUniformMatrix4fv_(AP_PASS_U("u_projection"), 1, GL_FALSE, P.projection);
+    glUniformMatrix4fv_(AP_PASS_U("u_light_viewproj"), 1, GL_FALSE, A.shadow_viewproj);
+    glUniform3fv_(AP_PASS_U("u_eye"), 1, P.current_eye);
+    glUniform3fv_(AP_PASS_U("u_previous_eye"), 1, P.previous_eye);
+    glUniform1f_(AP_PASS_U("u_near"), P.near);
+    glUniform1f_(AP_PASS_U("u_far"), P.far);
+    glUniform1i_(AP_PASS_U("u_perspective"), P.perspective);
+    float toward[3] = {-A.sun_direction[0], -A.sun_direction[1], -A.sun_direction[2]};
+    v3_normalize(toward);
+    glUniform3fv_(AP_PASS_U("u_toward_sun"), 1, toward);
+    float light[3], ambient[3], fog[3];
+    for (int i = 0; i < 3; i++) {
+        light[i] = to_linear(A.sun_color[i]) * A.sun_strength;
+        ambient[i] = to_linear(A.ambient[i]);
+        fog[i] = to_linear(A.fog_color[i]);
+    }
+    glUniform3fv_(AP_PASS_U("u_sun_light"), 1, light);
+    glUniform3fv_(AP_PASS_U("u_ambient_light"), 1, ambient);
+    glUniform3fv_(AP_PASS_U("u_fog_light"), 1, fog);
+    glUniform1i_(AP_PASS_U("u_shadows"), shadowed);
+    glUniform2f_(AP_PASS_U("u_shadow_texel"), 1.0f / (A.shadow_size > 0 ? A.shadow_size : 1),
+                 1.0f / (A.shadow_size > 0 ? A.shadow_size : 1));
+    sky_upload(passes[id].sky);
+#undef AP_PASS_U
+    pass_draw();
+    glBindVertexArray_(0);
+    for (int i = 11; i >= 0; i--)
+        bind_unit(i, 0);
+    glDepthMask_(GL_TRUE);
+    glEnable_(GL_BLEND);
+    use_blend(A.blend);
+    if (buffer)
+        set_target();
+}
+void ap_pass_free(long id) {
+    if (!pass_ok(id))
+        return;
+    glDeleteProgram_(passes[id].program);
+    memset(&passes[id], 0, sizeof passes[id]);
+}
+static void passes_close(void) {
+    for (long i = 1; i < AP_MAX_PASSES; i++)
+        if (passes[i].used)
+            ap_pass_free(i);
+    for (long i = 1; i < AP_MAX_BUFFERS; i++)
+        if (buffers[i].used)
+            ap_buffer_free(i);
+}
+
+/* How bright the sun is, times its color (1 as given; more for strong daylight with effects). */
+void ap_sun_strength(double strength) {
+    A.sun_strength = (float)fmax(strength, 0);
+}
+/* How far shadows blur at their edges, in shadow-map texels (1.5 by default). */
+void ap_shadow_softness(double texels) {
+    A.shadow_soft = (float)fmin(fmax(texels, 0), 16);
+}
+
 /* Built-in shapes, centered on the origin. */
 static void face(const float *origin, const float *across, const float *up, const float *normal,
                  float tiles_u, float tiles_v) {
@@ -3303,6 +5053,69 @@ long ap_mesh_cylinder(double bottom_radius, double top_radius, double height, lo
         }
     }
     return ap_mesh_end();
+}
+/* A capsule around the y axis: a sphere of `top_radius` centered at `top_y` joined smoothly to
+   one of `bottom_radius` at `bottom_y` (a rounded limb when they differ). */
+long ap_mesh_capsule(double top_radius, double bottom_radius, double top_y, double bottom_y,
+                     long slices, long rings) {
+    if (slices < 3)
+        slices = 3;
+    if (rings < 2)
+        rings = 2;
+    if (top_y < bottom_y) {
+        double y = top_y, r = top_radius;
+        top_y = bottom_y, top_radius = bottom_radius;
+        bottom_y = y, bottom_radius = r;
+    }
+    double gap = top_y - bottom_y;
+    /* where the cone joining the spheres touches them, as a latitude */
+    double tangent = gap > fabs(top_radius - bottom_radius)
+                         ? asin((top_radius - bottom_radius) / (gap > 0 ? gap : 1))
+                         : 0;
+    double total = top_y + top_radius - (bottom_y - bottom_radius);
+    ap_mesh_begin();
+    long rows = 0;
+    for (int cap = 0; cap < 2; cap++)
+        for (long ring = 0; ring <= rings; ring++, rows++) {
+            double from = cap ? tangent : M_PI / 2, to = cap ? -M_PI / 2 : tangent;
+            double latitude = from + (to - from) * ring / rings;
+            double radius = cap ? bottom_radius : top_radius, center = cap ? bottom_y : top_y;
+            double ny = sin(latitude), across = cos(latitude);
+            double y = center + ny * radius;
+            for (long slice = 0; slice <= slices; slice++) {
+                double theta = 2 * M_PI * slice / slices, x = cos(theta), z = -sin(theta);
+                ap_mesh_vertex(x * across * radius, y, z * across * radius, x * across, ny,
+                               z * across, (double)slice / slices,
+                               (top_y + top_radius - y) / (total > 0 ? total : 1));
+            }
+        }
+    long width = slices + 1;
+    for (long row = 0; row + 1 < rows; row++)
+        for (long slice = 0; slice < slices; slice++) {
+            long a = row * width + slice, b = a + width;
+            ap_mesh_triangle(a, b, a + 1);
+            ap_mesh_triangle(a + 1, b, b + 1);
+        }
+    return ap_mesh_end();
+}
+/* Draws a mesh placed by a matrix (after the current 3D transform). */
+void ap_mesh_draw_matrix(long id, long texture, long material, ApMatrix placement, long r, long g,
+                         long b, long a) {
+    if (!in3d())
+        return;
+    Mesh *mesh = mesh_of(id);
+    if (!mesh) {
+        fail("drawing a mesh that does not exist (or was freed)");
+        return;
+    }
+    flush3();
+    AP_COLOR(color);
+    float local[16], model[16];
+    matrix_floats(local, &placement);
+    m4_multiply(model, A.model[A.model_depth], local);
+    Texture *t = texture_of(texture);
+    Draw3 d = {model, t ? t->id : white(), color, true, false, false, material_of(material)};
+    draw_mesh(mesh, &d, 0);
 }
 /* A ring around the y axis: `radius` to the middle of the tube, `tube` the tube's radius. */
 long ap_mesh_torus(double radius, double tube, long rings, long sides) {
@@ -3688,6 +5501,41 @@ void ap_model_draw(long id, long material, double x, double y, double z, double 
     memcpy(base, A.model[A.model_depth], sizeof base);
     placement(base, x, y, z, rx, ry, rz, sx, sy, sz);
     draw_model(model, base, material, color, 0);
+}
+/* Draws a model placed by a matrix (after the current 3D transform). */
+void ap_model_draw_matrix(long id, long material, ApMatrix placement, long r, long g, long b,
+                          long a) {
+    if (!in3d())
+        return;
+    Model *model = model_or_fail(id);
+    if (!model)
+        return;
+    flush3();
+    AP_COLOR(color);
+    float local[16], base[16];
+    matrix_floats(local, &placement);
+    m4_multiply(base, A.model[A.model_depth], local);
+    draw_model(model, base, material, color, 0);
+}
+/* A node's parent (-1 for a root). */
+long ap_model_node_parent(long id, long node) {
+    Model *model = model_of(id);
+    return model && node >= 0 && node < model->node_count ? model->nodes[node].parent : -1;
+}
+/* The node `k`th in an order where parents come before their children. */
+long ap_model_node_order(long id, long k) {
+    Model *model = model_of(id);
+    return model && k >= 0 && k < model->node_count ? model->order[k] : -1;
+}
+/* A node's transform as loaded: results 0 to 2 translation, 3 to 6 rotation, 7 to 9 scale. */
+void ap_model_node_rest(long id, long node) {
+    Model *model = model_or_fail(id);
+    if (!model || node < 0 || node >= model->node_count)
+        return;
+    Node *n = &model->nodes[node];
+    memcpy(A.result, n->rest_t, 3 * sizeof(float));
+    memcpy(A.result + 3, n->rest_r, 4 * sizeof(float));
+    memcpy(A.result + 7, n->rest_s, 3 * sizeof(float));
 }
 /* Draws a model once per matrix, like ap_mesh_draw_many (all in the same pose). */
 void ap_model_draw_many(long id, long material, const void *matrices, long count,
@@ -4646,6 +6494,1028 @@ void ap_world_draw(long id, long r, long g, long b, long a) {
     }
 }
 
+/* --- Navigation ---------------------------------------------------------------------------- */
+/* A grid of the places an upright capsule can stand in a World, for finding paths. Each cell
+   (`cell` units square) holds every walkable floor in its column (stacked floors, bridges, the
+   tops of crates), found where the column crosses surfaces flat enough (within `slope`
+   degrees) with room above for the capsule (`radius` wide, `height` tall: things lower than
+   `step` don't count, being stepped over). Floors in neighboring cells are linked when they
+   are within a step (or the slope's rise) of each other; diagonals only when both sides are
+   open. Paths are A* searches over the links, then pulled straight wherever the straight line
+   stays on linked floors. Navigation needs no window (but drawing it does). */
+#define AP_MAX_NAVS 32
+#define AP_NAV_LAYERS 6
+typedef struct {
+    float y, cost;
+    int x, z;
+    int link[8]; /* the node in each direction, or -1 */
+} NavNode;
+typedef struct {
+    bool used;
+    long world;
+    double low[3], high[3], cell, radius, height, step, slope;
+    int nx, nz;
+    int *column_first; /* nx * nz + 1 */
+    NavNode *nodes;
+    int count;
+    /* search */
+    float *g;
+    int *parent, *stamp, *heap, stamp_now;
+    /* the last path */
+    double *path;
+    int path_count, path_capacity;
+    bool reached;
+} Nav;
+static Nav navs[AP_MAX_NAVS];
+static double nav_results[4];
+static const int nav_dx[8] = {1, 0, -1, 0, 1, -1, -1, 1};
+static const int nav_dz[8] = {0, 1, 0, -1, 1, 1, -1, -1};
+
+static Nav *nav_of(long id) {
+    if (id > 0 && id < AP_MAX_NAVS && navs[id].used)
+        return &navs[id];
+    fail("using a navigation grid that does not exist (or was freed)");
+    return NULL;
+}
+static void nav_position(const Nav *n, const NavNode *node, double *out) {
+    out[0] = n->low[0] + (node->x + 0.5) * n->cell;
+    out[1] = node->y;
+    out[2] = n->low[2] + (node->z + 0.5) * n->cell;
+}
+/* Whether the capsule fits standing at `foot`. */
+static bool nav_clear(World *w, const Nav *n, const double *foot) {
+    double r = n->radius;
+    double bottom = foot[1] + n->step + r + 0.02, top = foot[1] + n->height - r;
+    if (top < bottom)
+        top = bottom;
+    for (double y = bottom;; y += r) {
+        if (y > top)
+            y = top;
+        double c[3] = {foot[0], y, foot[2]};
+        if (sphere_depth(w, c, r, NULL) > 0)
+            return false;
+        if (y >= top)
+            break;
+    }
+    return true;
+}
+static int nav_cmp_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return x < y ? -1 : x > y;
+}
+static void nav_release(Nav *n) {
+    free(n->column_first);
+    free(n->nodes);
+    free(n->g);
+    free(n->parent);
+    free(n->stamp);
+    free(n->heap);
+    n->column_first = NULL, n->nodes = NULL, n->g = NULL, n->parent = NULL, n->stamp = NULL;
+    n->heap = NULL;
+    n->count = 0;
+}
+static void nav_build(Nav *n) {
+    World *w = world_of(n->world);
+    nav_release(n);
+    if (!w)
+        return;
+    world_ready(w);
+    int nx = n->nx, nz = n->nz;
+    n->column_first = calloc((size_t)nx * nz + 1, sizeof(int));
+    int capacity = nx * nz + 16;
+    n->nodes = malloc(sizeof(NavNode) * (size_t)capacity);
+    double min_up = cos(n->slope * M_PI / 180);
+    for (int z = 0; z < nz; z++)
+        for (int x = 0; x < nx; x++) {
+            n->column_first[z * nx + x] = n->count;
+            double cx = n->low[0] + (x + 0.5) * n->cell, cz = n->low[2] + (z + 0.5) * n->cell;
+            double top[3] = {cx, n->high[1], cz}, bottom[3] = {cx, n->low[1], cz};
+            double ql[3] = {cx - 1e-4, n->low[1], cz - 1e-4}, qh[3] = {cx + 1e-4, n->high[1], cz + 1e-4};
+            world_query(w, ql, qh);
+            float floors[64];
+            int found = 0;
+            for (int i = 0; i < world_found_count && found < 64; i++) {
+                const Tri *t = &w->tris[world_found[i]];
+                /* either way up: what counts is room above it, tested next */
+                if (fabs(t->n[1]) < min_up)
+                    continue;
+                double along = segment_crosses(t, top, bottom);
+                if (along < 0)
+                    continue;
+                floors[found++] = (float)(top[1] + (bottom[1] - top[1]) * along);
+            }
+            qsort(floors, (size_t)found, sizeof(float), nav_cmp_float);
+            int layers = 0;
+            float last = 1e30f;
+            for (int i = found - 1; i >= 0 && layers < AP_NAV_LAYERS; i--) {
+                if (last - floors[i] < 0.05f) /* the same floor, from two triangles */
+                    continue;
+                last = floors[i];
+                double foot[3] = {cx, floors[i], cz};
+                if (!nav_clear(w, n, foot))
+                    continue;
+                if (n->count == capacity) {
+                    capacity *= 2;
+                    n->nodes = realloc(n->nodes, sizeof(NavNode) * (size_t)capacity);
+                }
+                NavNode *node = &n->nodes[n->count++];
+                node->y = floors[i];
+                node->cost = 1;
+                node->x = x, node->z = z;
+                for (int d = 0; d < 8; d++)
+                    node->link[d] = -1;
+                layers++;
+            }
+        }
+    n->column_first[nx * nz] = n->count;
+    /* Links: to the floor in each neighboring column nearest in height, within reach. */
+    double rise = fmax(n->step, n->cell * tan(fmin(n->slope, 89) * M_PI / 180)) + 0.02;
+    bool check_middle = n->cell > n->radius * 1.5;
+    for (int i = 0; i < n->count; i++) {
+        NavNode *a = &n->nodes[i];
+        for (int d = 0; d < 4; d++) {
+            int x = a->x + nav_dx[d], z = a->z + nav_dz[d];
+            if (x < 0 || z < 0 || x >= nx || z >= nz)
+                continue;
+            int best = -1;
+            double nearest = rise * (d < 4 ? 1 : 1.42);
+            for (int j = n->column_first[z * nx + x]; j < n->column_first[z * nx + x + 1]; j++) {
+                double dy = fabs(n->nodes[j].y - a->y);
+                if (dy <= nearest)
+                    nearest = dy, best = j;
+            }
+            if (best < 0)
+                continue;
+            if (check_middle) {
+                double p[3], q[3], m[3];
+                nav_position(n, a, p);
+                nav_position(n, &n->nodes[best], q);
+                for (int c = 0; c < 3; c++)
+                    m[c] = (p[c] + q[c]) / 2;
+                m[1] = fmax(p[1], q[1]);
+                if (!nav_clear(w, n, m))
+                    continue;
+            }
+            a->link[d] = best;
+            n->nodes[best].link[(d + 2) % 4] = i;
+        }
+    }
+    /* Diagonals: only around a corner that is open on both sides. */
+    for (int i = 0; i < n->count; i++) {
+        NavNode *a = &n->nodes[i];
+        for (int d = 4; d < 8; d++) {
+            int side_x = d == 4 || d == 7 ? 0 : 2, side_z = d == 4 || d == 5 ? 1 : 3;
+            int via_x = a->link[side_x], via_z = a->link[side_z];
+            if (via_x < 0 || via_z < 0)
+                continue;
+            int to1 = n->nodes[via_x].link[side_z], to2 = n->nodes[via_z].link[side_x];
+            if (to1 >= 0 && to1 == to2)
+                a->link[d] = to1;
+        }
+    }
+    n->g = malloc(sizeof(float) * (size_t)(n->count + 1));
+    n->parent = malloc(sizeof(int) * (size_t)(n->count + 1));
+    n->stamp = calloc((size_t)(n->count + 1), sizeof(int));
+    n->heap = malloc(sizeof(int) * (size_t)(n->count * 8 + 16));
+    n->stamp_now = 0;
+}
+/* A grid over the box from (lx, ly, lz) to (hx, hy, hz) of a World. */
+long ap_nav_new(long world, double lx, double ly, double lz, double hx, double hy, double hz,
+                double cell, double radius, double height, double step, double slope) {
+    if (!world_of(world))
+        return 0;
+    if (cell <= 0.01 || hx <= lx || hz <= lz || hy <= ly) {
+        fail("a navigation grid needs a box with size and cells larger than 0.01");
+        return 0;
+    }
+    double cells = ((hx - lx) / cell) * ((hz - lz) / cell);
+    if (cells > 16e6) {
+        fail("a navigation grid of %.0f cells is too large (16 million at most)", cells);
+        return 0;
+    }
+    for (int i = 1; i < AP_MAX_NAVS; i++)
+        if (!navs[i].used) {
+            Nav *n = &navs[i];
+            memset(n, 0, sizeof *n);
+            n->used = true;
+            n->world = world;
+            double low[3] = {lx, ly, lz}, high[3] = {hx, hy, hz};
+            d3_copy(n->low, low);
+            d3_copy(n->high, high);
+            n->cell = cell;
+            n->radius = radius > 0.01 ? radius : 0.01;
+            n->height = height > n->radius * 2 ? height : n->radius * 2;
+            n->step = step > 0 ? step : 0;
+            n->slope = slope > 0 ? slope : 0;
+            n->nx = (int)ceil((hx - lx) / cell);
+            n->nz = (int)ceil((hz - lz) / cell);
+            nav_build(n);
+            return i;
+        }
+    fail("too many navigation grids (%d)", AP_MAX_NAVS - 1);
+    return 0;
+}
+/* Builds it again from the World as it is now (after a door opens), clearing costs. */
+void ap_nav_rebuild(long id) {
+    Nav *n = nav_of(id);
+    if (n)
+        nav_build(n);
+}
+void ap_nav_free(long id) {
+    if (id <= 0 || id >= AP_MAX_NAVS || !navs[id].used)
+        return;
+    nav_release(&navs[id]);
+    free(navs[id].path);
+    memset(&navs[id], 0, sizeof navs[id]);
+}
+long ap_nav_count(long id) {
+    Nav *n = nav_of(id);
+    return n ? n->count : 0;
+}
+/* The floor nearest a point: in its column within a step below and its height above, or
+   else the nearest within `within` units. -1 if none. */
+static int nav_find_node(const Nav *n, const double *p, double within) {
+    int cx = (int)floor((p[0] - n->low[0]) / n->cell), cz = (int)floor((p[2] - n->low[2]) / n->cell);
+    int reach = (int)ceil(within / n->cell);
+    int best = -1;
+    double best_score = 1e30;
+    for (int ring = 0; ring <= reach; ring++) {
+        for (int z = cz - ring; z <= cz + ring; z++)
+            for (int x = cx - ring; x <= cx + ring; x++) {
+                if (abs(x - cx) != ring && abs(z - cz) != ring)
+                    continue;
+                if (x < 0 || z < 0 || x >= n->nx || z >= n->nz)
+                    continue;
+                for (int j = n->column_first[z * n->nx + x]; j < n->column_first[z * n->nx + x + 1]; j++) {
+                    const NavNode *node = &n->nodes[j];
+                    if (node->cost < 0)
+                        continue;
+                    double q[3];
+                    nav_position(n, node, q);
+                    double dy = p[1] - q[1];
+                    /* standing on it: a little below the feet to the head above */
+                    double vertical = dy < -n->step - 0.05 ? (-dy) * 4 : dy > n->height ? dy * 2 : fabs(dy) * 0.25;
+                    double dx = p[0] - q[0], dz = p[2] - q[2];
+                    double score = sqrt(dx * dx + dz * dz) + vertical;
+                    if (score < best_score)
+                        best_score = score, best = j;
+                }
+            }
+        if (best >= 0 && best_score <= (ring + 0.5) * n->cell + n->step)
+            break;
+    }
+    return best_score <= within + n->height ? best : -1;
+}
+bool ap_nav_walkable(long id, double x, double y, double z) {
+    Nav *n = nav_of(id);
+    if (!n)
+        return false;
+    int cx = (int)floor((x - n->low[0]) / n->cell), cz = (int)floor((z - n->low[2]) / n->cell);
+    if (cx < 0 || cz < 0 || cx >= n->nx || cz >= n->nz)
+        return false;
+    for (int j = n->column_first[cz * n->nx + cx]; j < n->column_first[cz * n->nx + cx + 1]; j++) {
+        double dy = y - n->nodes[j].y;
+        if (n->nodes[j].cost >= 0 && dy > -n->step - 0.05 && dy < n->step + 0.5)
+            return true;
+    }
+    return false;
+}
+/* The nearest place to stand, within `within` units: results 0-2; false if none. */
+bool ap_nav_nearest(long id, double x, double y, double z, double within) {
+    Nav *n = nav_of(id);
+    if (!n)
+        return false;
+    double p[3] = {x, y, z};
+    int i = nav_find_node(n, p, within);
+    if (i < 0)
+        return false;
+    nav_position(n, &n->nodes[i], nav_results);
+    return true;
+}
+double ap_nav_result(long index) {
+    return index >= 0 && index < 4 ? nav_results[index] : 0;
+}
+/* Sets the cost of crossing the floors in a box: 1 is normal, more is avoided (mud, fire,
+   the open), less than 0 forbids them (a closed door, a trap). */
+void ap_nav_cost(long id, double lx, double ly, double lz, double hx, double hy, double hz,
+                 double cost) {
+    Nav *n = nav_of(id);
+    if (!n)
+        return;
+    for (int i = 0; i < n->count; i++) {
+        double p[3];
+        nav_position(n, &n->nodes[i], p);
+        if (p[0] >= lx && p[0] <= hx && p[1] >= ly && p[1] <= hy && p[2] >= lz && p[2] <= hz)
+            n->nodes[i].cost = (float)(cost < 0 ? -1 : cost);
+    }
+}
+
+/* A*: a binary heap ordered by g + h. */
+static float *nav_f;
+static int nav_f_capacity;
+static void nav_heap_push(int *heap, int *size, int node) {
+    int i = (*size)++;
+    heap[i] = node;
+    while (i > 0) {
+        int up = (i - 1) / 2;
+        if (nav_f[heap[up]] <= nav_f[heap[i]])
+            break;
+        int t = heap[up];
+        heap[up] = heap[i], heap[i] = t;
+        i = up;
+    }
+}
+static int nav_heap_pop(int *heap, int *size) {
+    int top = heap[0];
+    heap[0] = heap[--(*size)];
+    int i = 0;
+    for (;;) {
+        int l = i * 2 + 1, r = l + 1, m = i;
+        if (l < *size && nav_f[heap[l]] < nav_f[heap[m]])
+            m = l;
+        if (r < *size && nav_f[heap[r]] < nav_f[heap[m]])
+            m = r;
+        if (m == i)
+            break;
+        int t = heap[m];
+        heap[m] = heap[i], heap[i] = t;
+        i = m;
+    }
+    return top;
+}
+static double nav_heuristic(const Nav *n, const NavNode *a, const NavNode *b) {
+    double dx = abs(a->x - b->x), dz = abs(a->z - b->z);
+    double flat = (dx + dz + (1.41421356 - 2) * fmin(dx, dz)) * n->cell;
+    return flat + fabs(a->y - b->y);
+}
+/* Whether a straight line from node a to the point `to` (over node b) keeps to linked floors
+   no costlier than `most`: walked column by column. */
+static bool nav_straight(const Nav *n, int a, int b, double most) {
+    const NavNode *from = &n->nodes[a], *to = &n->nodes[b];
+    double fx = from->x + 0.5, fz = from->z + 0.5, tx = to->x + 0.5, tz = to->z + 0.5;
+    double dx = tx - fx, dz = tz - fz;
+    double length = sqrt(dx * dx + dz * dz);
+    int steps = (int)ceil(length * 4);
+    int current = a;
+    for (int s = 1; s <= steps; s++) {
+        double t = (double)s / steps;
+        /* the capsule's width: test the line and both its sides */
+        int x = (int)floor(fx + dx * t), z = (int)floor(fz + dz * t);
+        const NavNode *c = &n->nodes[current];
+        if (x == c->x && z == c->z)
+            continue;
+        int sx = x - c->x, sz = z - c->z;
+        if (abs(sx) > 1 || abs(sz) > 1)
+            return false;
+        int d = -1;
+        for (int k = 0; k < 8; k++)
+            if (nav_dx[k] == sx && nav_dz[k] == sz)
+                d = k;
+        int next = d >= 0 ? c->link[d] : -1;
+        if (next < 0 || n->nodes[next].cost < 0 || n->nodes[next].cost > most + 1e-3)
+            return false;
+        current = next;
+    }
+    return current == b;
+}
+static void nav_path_push(Nav *n, const double *p) {
+    if (n->path_count == n->path_capacity) {
+        n->path_capacity = n->path_capacity ? n->path_capacity * 2 : 64;
+        n->path = realloc(n->path, sizeof(double) * 3 * (size_t)n->path_capacity);
+    }
+    d3_copy(n->path + 3 * n->path_count++, p);
+}
+/* Finds a path; returns how many points it has (from the start to the goal), 0 if there is
+   none. With `partial`, a goal that can't be reached still gives a path to the nearest
+   place that can (ap_nav_reached tells which). With `smooth`, corners are cut wherever the
+   straight line stays on the grid. */
+long ap_nav_find(long id, double sx, double sy, double sz, double gx, double gy, double gz,
+                 bool smooth, bool partial) {
+    Nav *n = nav_of(id);
+    if (!n)
+        return 0;
+    n->path_count = 0;
+    n->reached = false;
+    double start_p[3] = {sx, sy, sz}, goal_p[3] = {gx, gy, gz};
+    int start = nav_find_node(n, start_p, n->cell * 4);
+    int goal = nav_find_node(n, goal_p, partial ? n->cell * 8 : n->cell * 2);
+    if (start < 0 || (goal < 0 && !partial))
+        return 0;
+    if (nav_f_capacity < n->count + 1) {
+        nav_f_capacity = n->count + 1;
+        nav_f = realloc(nav_f, sizeof(float) * (size_t)nav_f_capacity);
+    }
+    /* With no goal on the grid, aim at the grid's floor nearest the goal point. */
+    if (goal < 0) {
+        goal = nav_find_node(n, goal_p, 1e9);
+        if (goal < 0)
+            return 0;
+    }
+    int stamp = ++n->stamp_now;
+    if (stamp == 0x7fffffff) {
+        memset(n->stamp, 0, sizeof(int) * (size_t)(n->count + 1));
+        stamp = n->stamp_now = 1;
+    }
+    /* stamp: visited this search; stamp is negated once closed */
+    int size = 0, heap_capacity = n->count * 8 + 16;
+    const NavNode *target = &n->nodes[goal];
+    n->g[start] = 0;
+    n->parent[start] = -1;
+    n->stamp[start] = stamp;
+    nav_f[start] = (float)nav_heuristic(n, &n->nodes[start], target);
+    nav_heap_push(n->heap, &size, start);
+    int best = start;
+    double best_h = nav_f[start];
+    while (size > 0) {
+        int i = nav_heap_pop(n->heap, &size);
+        if (n->stamp[i] == -stamp)
+            continue;
+        n->stamp[i] = -stamp;
+        if (i == goal) {
+            best = goal;
+            break;
+        }
+        const NavNode *a = &n->nodes[i];
+        double h = nav_heuristic(n, a, target);
+        if (h < best_h)
+            best_h = h, best = i;
+        for (int d = 0; d < 8; d++) {
+            int j = a->link[d];
+            if (j < 0 || n->stamp[j] == -stamp)
+                continue;
+            const NavNode *b = &n->nodes[j];
+            if (b->cost < 0)
+                continue;
+            double flat = (d < 4 ? 1 : 1.41421356) * n->cell;
+            double cost = (flat + fabs(b->y - a->y)) * (a->cost + b->cost) * 0.5;
+            double g = n->g[i] + cost;
+            if (n->stamp[j] == stamp && g >= n->g[j])
+                continue;
+            n->stamp[j] = stamp;
+            n->g[j] = (float)g;
+            n->parent[j] = i;
+            nav_f[j] = (float)(g + nav_heuristic(n, b, target));
+            if (size < heap_capacity)
+                nav_heap_push(n->heap, &size, j);
+        }
+    }
+    n->reached = best == goal;
+    if (!n->reached && !partial)
+        return 0;
+    /* The nodes from the start to the end, in order. */
+    int length = 0;
+    for (int i = best; i >= 0; i = n->parent[i])
+        length++;
+    int *chain = malloc(sizeof(int) * (size_t)length);
+    int k = length;
+    for (int i = best; i >= 0; i = n->parent[i])
+        chain[--k] = i;
+    double p[3];
+    nav_path_push(n, start_p);
+    if (smooth) {
+        int anchor = 0;
+        while (anchor < length - 1) {
+            /* the farthest node in a straight line, not crossing costlier ground than the
+               path itself */
+            int reach = anchor + 1;
+            double most = n->nodes[chain[anchor]].cost;
+            for (int j = anchor + 2; j < length; j++) {
+                most = fmax(most, n->nodes[chain[j]].cost);
+                if (!nav_straight(n, chain[anchor], chain[j], most))
+                    break;
+                reach = j;
+            }
+            anchor = reach;
+            if (anchor < length - 1) {
+                nav_position(n, &n->nodes[chain[anchor]], p);
+                nav_path_push(n, p);
+            }
+        }
+    } else
+        for (int j = 1; j < length - 1; j++) {
+            nav_position(n, &n->nodes[chain[j]], p);
+            nav_path_push(n, p);
+        }
+    if (n->reached) {
+        /* to the goal point itself, standing on the goal's floor */
+        double end[3] = {gx, n->nodes[goal].y, gz};
+        nav_path_push(n, end);
+    } else {
+        nav_position(n, &n->nodes[best], p);
+        nav_path_push(n, p);
+    }
+    free(chain);
+    return n->path_count;
+}
+bool ap_nav_reached(long id) {
+    Nav *n = nav_of(id);
+    return n && n->reached;
+}
+double ap_nav_point(long id, long index, long axis) {
+    Nav *n = nav_of(id);
+    if (!n || index < 0 || index >= n->path_count || axis < 0 || axis > 2)
+        return 0;
+    return n->path[index * 3 + axis];
+}
+/* Draws each floor as a small cross, and with `links` the links between them (between
+   begin_3d and end_3d). */
+void ap_nav_draw(long id, long r, long g, long b, long a, bool links) {
+    Nav *n = nav_of(id);
+    if (!n || !in3d())
+        return;
+    double s = n->cell * 0.2;
+    for (int i = 0; i < n->count; i++) {
+        double p[3];
+        nav_position(n, &n->nodes[i], p);
+        p[1] += 0.03;
+        long rr = r, gg = g, bb = b;
+        if (n->nodes[i].cost < 0)
+            rr = 255, gg = 40, bb = 40;
+        else if (n->nodes[i].cost > 1)
+            rr = 255, gg = 170, bb = 40;
+        if (links) {
+            for (int d = 0; d < 2; d++) {
+                int j = n->nodes[i].link[d];
+                if (j < 0)
+                    continue;
+                double q[3];
+                nav_position(n, &n->nodes[j], q);
+                ap_line3d(p[0], p[1], p[2], q[0], q[1] + 0.03, q[2], rr, gg, bb, a);
+            }
+        } else {
+            ap_line3d(p[0] - s, p[1], p[2], p[0] + s, p[1], p[2], rr, gg, bb, a);
+            ap_line3d(p[0], p[1], p[2] - s, p[0], p[1], p[2] + s, rr, gg, bb, a);
+        }
+    }
+}
+
+/* --- Cloth ---------------------------------------------------------------------------------- */
+/* A sheet of points joined by links (along, across, diagonally, and two apart to resist
+   bending), moved by Verlet integration in fixed steps of 1/120 s: gravity, damping, wind that
+   pushes on each triangle by how squarely it meets it, then the links solved a few times over
+   and collisions with spheres, capsules, a floor, and a collision world. Pinned points follow
+   where they are pinned (a cape's shoulders, a flag's pole), moved smoothly across the steps.
+   The sheet draws as a two-sided mesh whose vertices are rewritten each frame. */
+#define AP_MAX_CLOTHS 64
+#define AP_CLOTH_COLLIDERS 24
+typedef struct {
+    float p[3], prev[3];
+    float pin_from[3], pin_to[3];
+    bool pinned;
+} ClothPoint;
+typedef struct {
+    int a, b;
+    float rest, stiffness;
+} ClothLink;
+enum {
+    CLOTH_GRAVITY,      /* 3 */
+    CLOTH_WIND = 3,     /* 3 */
+    CLOTH_TURBULENCE = 6,
+    CLOTH_DAMPING,
+    CLOTH_STRETCH,
+    CLOTH_BEND,
+    CLOTH_DRAG,
+    CLOTH_THICKNESS,
+    CLOTH_ITERATIONS,
+    CLOTH_FRICTION,
+    CLOTH_SETTINGS
+};
+typedef struct {
+    bool used;
+    int columns, rows;
+    ClothPoint *points;
+    ClothLink *links;
+    int link_count;
+    float settings[CLOTH_SETTINGS];
+    float spheres[AP_CLOTH_COLLIDERS][4];
+    float capsules[AP_CLOTH_COLLIDERS][7];
+    int sphere_count, capsule_count;
+    bool has_floor;
+    float floor;
+    int world;
+    double waiting; /* time not yet stepped */
+    double clock;
+    int mesh;
+    Vertex3 *vertices;
+} Cloth;
+static Cloth cloths[AP_MAX_CLOTHS];
+static Cloth *cloth_of(long id) {
+    if (id > 0 && id < AP_MAX_CLOTHS && cloths[id].used)
+        return &cloths[id];
+    fail("using a cloth that does not exist (or was freed)");
+    return NULL;
+}
+static void cloth_link(Cloth *c, int a, int b, float stiffness) {
+    ClothLink *l = &c->links[c->link_count++];
+    l->a = a, l->b = b, l->stiffness = stiffness;
+    const float *p = c->points[a].p, *q = c->points[b].p;
+    l->rest = sqrtf((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) +
+                    (p[2] - q[2]) * (p[2] - q[2]));
+}
+/* Places every point of the sheet: `columns` across `width` along x, `rows` down `height`
+   along -y, through a matrix, at rest. */
+static void cloth_lay(Cloth *c, const float *m, float width, float height) {
+    for (int r = 0; r < c->rows; r++)
+        for (int k = 0; k < c->columns; k++) {
+            ClothPoint *p = &c->points[r * c->columns + k];
+            float local[4] = {((float)k / (c->columns - 1) - 0.5f) * width,
+                              -(float)r / (c->rows - 1) * height, 0, 1};
+            float world[4];
+            m4_transform(world, m, local);
+            memcpy(p->p, world, 3 * sizeof(float));
+            memcpy(p->prev, world, 3 * sizeof(float));
+            memcpy(p->pin_from, world, 3 * sizeof(float));
+            memcpy(p->pin_to, world, 3 * sizeof(float));
+        }
+}
+long ap_cloth_new(long columns, long rows, double width, double height) {
+    if (!ready())
+        return 0;
+    if (columns < 2 || rows < 2 || columns > 256 || rows > 256) {
+        fail("a cloth has 2 to 256 columns and rows");
+        return 0;
+    }
+    int slot = 0;
+    for (int i = 1; i < AP_MAX_CLOTHS && !slot; i++)
+        if (!cloths[i].used)
+            slot = i;
+    if (!slot) {
+        fail("too many cloths (%d)", AP_MAX_CLOTHS - 1);
+        return 0;
+    }
+    Cloth *c = &cloths[slot];
+    memset(c, 0, sizeof *c);
+    c->columns = (int)columns, c->rows = (int)rows;
+    int count = c->columns * c->rows;
+    c->points = calloc((size_t)count, sizeof(ClothPoint));
+    c->links = calloc((size_t)count * 6, sizeof(ClothLink));
+    float identity[16];
+    m4_identity(identity);
+    cloth_lay(c, identity, (float)width, (float)height);
+    for (int r = 0; r < c->rows; r++)
+        for (int k = 0; k < c->columns; k++) {
+            int i = r * c->columns + k;
+            if (k + 1 < c->columns)
+                cloth_link(c, i, i + 1, 1);
+            if (r + 1 < c->rows)
+                cloth_link(c, i, i + c->columns, 1);
+            if (k + 1 < c->columns && r + 1 < c->rows) {
+                cloth_link(c, i, i + c->columns + 1, 0.7f);
+                cloth_link(c, i + 1, i + c->columns, 0.7f);
+            }
+            if (k + 2 < c->columns)
+                cloth_link(c, i, i + 2, -1); /* bending: stiffness from the settings */
+            if (r + 2 < c->rows)
+                cloth_link(c, i, i + 2 * c->columns, -1);
+        }
+    /* the mesh: a grid of the same points, rewritten as they move */
+    ap_mesh_begin();
+    for (int r = 0; r < c->rows; r++)
+        for (int k = 0; k < c->columns; k++) {
+            const float *p = c->points[r * c->columns + k].p;
+            ap_mesh_vertex(p[0], p[1], p[2], 0, 0, 1, (double)k / (c->columns - 1),
+                           (double)r / (c->rows - 1));
+        }
+    for (int r = 0; r + 1 < c->rows; r++)
+        for (int k = 0; k + 1 < c->columns; k++) {
+            int i = r * c->columns + k;
+            ap_mesh_triangle(i, i + c->columns, i + 1);
+            ap_mesh_triangle(i + 1, i + c->columns, i + c->columns + 1);
+        }
+    c->mesh = (int)ap_mesh_end();
+    if (!c->mesh) {
+        free(c->points);
+        free(c->links);
+        memset(c, 0, sizeof *c);
+        return 0;
+    }
+    c->vertices = malloc((size_t)count * sizeof(Vertex3));
+    memcpy(c->vertices, A.build_vertices, (size_t)count * sizeof(Vertex3));
+    float defaults[CLOTH_SETTINGS] = {0, -9.8f, 0, 0, 0, 0, 0.3f, 0.01f, 1, 0.4f, 0.6f, 0.02f, 8, 0.5f};
+    memcpy(c->settings, defaults, sizeof defaults);
+    c->used = true;
+    return slot;
+}
+void ap_cloth_free(long id) {
+    if (id <= 0 || id >= AP_MAX_CLOTHS || !cloths[id].used)
+        return;
+    Cloth *c = &cloths[id];
+    if (A.open)
+        ap_mesh_free(c->mesh);
+    free(c->points);
+    free(c->links);
+    free(c->vertices);
+    memset(c, 0, sizeof *c);
+}
+static void cloths_close(void) {
+    for (int i = 1; i < AP_MAX_CLOTHS; i++)
+        if (cloths[i].used)
+            ap_cloth_free(i);
+}
+/* Settings in the order of the CLOTH_ names above. */
+void ap_cloth_settings(long id, const double *values, long count) {
+    Cloth *c = cloth_of(id);
+    if (!c || !values)
+        return;
+    for (long i = 0; i < count && i < CLOTH_SETTINGS; i++)
+        c->settings[i] = (float)values[i];
+}
+/* Lays the sheet out flat again, through a placement matrix (its top edge along the x axis,
+   hanging down y). */
+void ap_cloth_reset(long id, ApMatrix placement, double width, double height) {
+    Cloth *c = cloth_of(id);
+    if (!c)
+        return;
+    float m[16];
+    matrix_floats(m, &placement);
+    cloth_lay(c, m, (float)width, (float)height);
+    c->waiting = 0;
+}
+/* Pins point `index` (row * columns + column) at a position, from now until unpinned; the
+   point glides there over the next update. */
+void ap_cloth_pin(long id, long index, double x, double y, double z) {
+    Cloth *c = cloth_of(id);
+    if (!c || index < 0 || index >= c->columns * c->rows)
+        return;
+    ClothPoint *p = &c->points[index];
+    if (!p->pinned) {
+        memcpy(p->pin_from, p->p, sizeof p->pin_from);
+        p->pinned = true;
+    } else
+        memcpy(p->pin_from, p->pin_to, sizeof p->pin_from);
+    p->pin_to[0] = (float)x, p->pin_to[1] = (float)y, p->pin_to[2] = (float)z;
+}
+void ap_cloth_unpin(long id, long index) {
+    Cloth *c = cloth_of(id);
+    if (c && index >= 0 && index < c->columns * c->rows)
+        c->points[index].pinned = false;
+}
+/* Colliders, set again every frame: clear, then add spheres and capsules. */
+void ap_cloth_clear_colliders(long id) {
+    Cloth *c = cloth_of(id);
+    if (c)
+        c->sphere_count = c->capsule_count = 0;
+}
+void ap_cloth_sphere(long id, double x, double y, double z, double radius) {
+    Cloth *c = cloth_of(id);
+    if (!c || c->sphere_count >= AP_CLOTH_COLLIDERS)
+        return;
+    float *s = c->spheres[c->sphere_count++];
+    s[0] = (float)x, s[1] = (float)y, s[2] = (float)z, s[3] = (float)radius;
+}
+void ap_cloth_capsule(long id, double ax, double ay, double az, double bx, double by, double bz,
+                      double radius) {
+    Cloth *c = cloth_of(id);
+    if (!c || c->capsule_count >= AP_CLOTH_COLLIDERS)
+        return;
+    float *s = c->capsules[c->capsule_count++];
+    s[0] = (float)ax, s[1] = (float)ay, s[2] = (float)az;
+    s[3] = (float)bx, s[4] = (float)by, s[5] = (float)bz, s[6] = (float)radius;
+}
+void ap_cloth_floor(long id, bool on, double y) {
+    Cloth *c = cloth_of(id);
+    if (c)
+        c->has_floor = on, c->floor = (float)y;
+}
+/* A collision world the cloth drapes over (0 for none). */
+void ap_cloth_world(long id, long world) {
+    Cloth *c = cloth_of(id);
+    if (c)
+        c->world = world > 0 && world < AP_MAX_WORLDS && worlds[world].used ? (int)world : 0;
+}
+/* Pushes a point out of a sphere, letting friction take some of its sliding. */
+static void cloth_push(ClothPoint *p, const float *center, float radius, float friction) {
+    float d[3] = {p->p[0] - center[0], p->p[1] - center[1], p->p[2] - center[2]};
+    float length = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (length >= radius || p->pinned)
+        return;
+    if (length < 1e-6f)
+        d[1] = 1, length = 1;
+    for (int i = 0; i < 3; i++) {
+        p->p[i] = center[i] + d[i] / length * radius;
+        p->prev[i] += (p->p[i] - p->prev[i]) * friction;
+    }
+}
+static void cloth_collide(Cloth *c) {
+    float thickness = c->settings[CLOTH_THICKNESS], friction = c->settings[CLOTH_FRICTION];
+    int count = c->columns * c->rows;
+    World *w = c->world ? &worlds[c->world] : NULL;
+    if (w && !w->used)
+        w = NULL, c->world = 0;
+    for (int i = 0; i < count; i++) {
+        ClothPoint *p = &c->points[i];
+        if (p->pinned)
+            continue;
+        for (int s = 0; s < c->sphere_count; s++)
+            cloth_push(p, c->spheres[s], c->spheres[s][3] + thickness, friction);
+        for (int s = 0; s < c->capsule_count; s++) {
+            const float *k = c->capsules[s];
+            float ab[3] = {k[3] - k[0], k[4] - k[1], k[5] - k[2]};
+            float ap[3] = {p->p[0] - k[0], p->p[1] - k[1], p->p[2] - k[2]};
+            float along = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            float t = along > 1e-9f ? (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / along : 0;
+            t = fminf(fmaxf(t, 0), 1);
+            float center[3] = {k[0] + ab[0] * t, k[1] + ab[1] * t, k[2] + ab[2] * t};
+            cloth_push(p, center, k[6] + thickness, friction);
+        }
+        if (c->has_floor && p->p[1] < c->floor + thickness) {
+            p->p[1] = c->floor + thickness;
+            p->prev[0] += (p->p[0] - p->prev[0]) * friction;
+            p->prev[2] += (p->p[2] - p->prev[2]) * friction;
+        }
+        if (w) {
+            double center[3] = {p->p[0], p->p[1], p->p[2]}, out[3];
+            double depth = sphere_depth(w, center, thickness + 0.01, out);
+            if (depth > 0)
+                for (int k = 0; k < 3; k++) {
+                    p->p[k] += (float)(out[k] * depth);
+                    p->prev[k] += (p->p[k] - p->prev[k]) * friction;
+                }
+        }
+    }
+}
+static float cloth_noise(float x) {
+    return sinf(x) * 0.5f + sinf(x * 2.3f + 1.7f) * 0.3f + sinf(x * 5.1f + 4.1f) * 0.2f;
+}
+static void cloth_step(Cloth *c, float h, float blend) {
+    const float *s = c->settings;
+    int count = c->columns * c->rows;
+    float keep = 1 - fminf(fmaxf(s[CLOTH_DAMPING], 0), 1);
+    float h2 = h * h;
+    /* wind on each triangle, by how squarely it meets the wind (and the cloth's own motion) */
+    static float *force;
+    static int force_capacity;
+    if (force_capacity < count) {
+        force_capacity = count;
+        force = realloc(force, (size_t)count * 3 * sizeof(float));
+    }
+    memset(force, 0, (size_t)count * 3 * sizeof(float));
+    float t = (float)c->clock;
+    float turbulence = s[CLOTH_TURBULENCE], drag = s[CLOTH_DRAG];
+    float gust = 1 + turbulence * cloth_noise(t * 1.3f);
+    float wind[3] = {s[CLOTH_WIND] * gust, s[CLOTH_WIND + 1] * gust, s[CLOTH_WIND + 2] * gust};
+    bool windy = drag > 0 && (wind[0] != 0 || wind[1] != 0 || wind[2] != 0 || turbulence > 0);
+    if (windy || drag > 0)
+        for (int r = 0; r + 1 < c->rows; r++)
+            for (int k = 0; k + 1 < c->columns; k++)
+                for (int half = 0; half < 2; half++) {
+                    int i = r * c->columns + k;
+                    int tri[3] = {i, i + c->columns, i + 1};
+                    if (half)
+                        tri[0] = i + 1, tri[1] = i + c->columns, tri[2] = i + c->columns + 1;
+                    const float *a = c->points[tri[0]].p, *b = c->points[tri[1]].p,
+                                *d = c->points[tri[2]].p;
+                    float e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+                    float e2[3] = {d[0] - a[0], d[1] - a[1], d[2] - a[2]};
+                    float n[3];
+                    v3_cross(n, e1, e2); /* twice the area, along the normal */
+                    float local = turbulence * cloth_noise(t * 2.1f + a[0] * 0.9f + a[2] * 0.7f + a[1] * 0.5f);
+                    float relative[3];
+                    for (int q = 0; q < 3; q++) {
+                        float velocity = 0;
+                        for (int v = 0; v < 3; v++)
+                            velocity += (c->points[tri[v]].p[q] - c->points[tri[v]].prev[q]) / h;
+                        relative[q] = wind[q] * (1 + local) - velocity / 3;
+                    }
+                    float area = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                    if (area < 1e-9f)
+                        continue;
+                    float meet = (n[0] * relative[0] + n[1] * relative[1] + n[2] * relative[2]) / area;
+                    for (int v = 0; v < 3; v++)
+                        for (int q = 0; q < 3; q++)
+                            force[tri[v] * 3 + q] += n[q] * meet * drag * 0.5f / 3;
+                }
+    for (int i = 0; i < count; i++) {
+        ClothPoint *p = &c->points[i];
+        if (p->pinned) {
+            memcpy(p->prev, p->p, sizeof p->prev);
+            for (int q = 0; q < 3; q++)
+                p->p[q] = p->pin_from[q] + (p->pin_to[q] - p->pin_from[q]) * blend;
+            continue;
+        }
+        for (int q = 0; q < 3; q++) {
+            float velocity = (p->p[q] - p->prev[q]) * keep;
+            p->prev[q] = p->p[q];
+            p->p[q] += velocity + (s[CLOTH_GRAVITY + q] + force[i * 3 + q] * 20) * h2;
+        }
+    }
+    int iterations = (int)s[CLOTH_ITERATIONS];
+    if (iterations < 1)
+        iterations = 1;
+    if (iterations > 50)
+        iterations = 50;
+    float stretch = fminf(fmaxf(s[CLOTH_STRETCH], 0), 1), bend = fminf(fmaxf(s[CLOTH_BEND], 0), 1);
+    for (int it = 0; it < iterations; it++) {
+        for (int i = 0; i < c->link_count; i++) {
+            ClothLink *l = &c->links[i];
+            ClothPoint *a = &c->points[l->a], *b = &c->points[l->b];
+            float d[3] = {b->p[0] - a->p[0], b->p[1] - a->p[1], b->p[2] - a->p[2]};
+            float length = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (length < 1e-7f)
+                continue;
+            float k = l->stiffness < 0 ? bend : l->stiffness * stretch;
+            float wa = a->pinned ? 0 : 1, wb = b->pinned ? 0 : 1;
+            if (wa + wb == 0)
+                continue;
+            float correction = (length - l->rest) / length * k / (wa + wb);
+            for (int q = 0; q < 3; q++) {
+                a->p[q] += d[q] * correction * wa;
+                b->p[q] -= d[q] * correction * wb;
+            }
+        }
+        if (it == iterations - 1 || it % 3 == 2)
+            cloth_collide(c);
+    }
+    c->clock += h;
+}
+/* Moves the cloth on by `dt` seconds, in steps of 1/120 s (at most 16 a call). */
+void ap_cloth_update(long id, double dt) {
+    Cloth *c = cloth_of(id);
+    if (!c)
+        return;
+    const double h = 1.0 / 120;
+    c->waiting += fmin(fmax(dt, 0), 0.25);
+    int steps = (int)(c->waiting / h);
+    if (steps > 16) {
+        steps = 16;
+        c->waiting = steps * h;
+    }
+    for (int i = 0; i < steps; i++)
+        cloth_step(c, (float)h, (float)(i + 1) / steps);
+    c->waiting -= steps * h;
+    if (steps > 0)
+        for (int i = 0; i < c->columns * c->rows; i++)
+            if (c->points[i].pinned)
+                memcpy(c->points[i].pin_from, c->points[i].pin_to, sizeof c->points[i].pin_from);
+}
+/* Where point `index` is: results 0 to 2. */
+void ap_cloth_point(long id, long index) {
+    Cloth *c = cloth_of(id);
+    if (!c || index < 0 || index >= c->columns * c->rows)
+        return;
+    for (int i = 0; i < 3; i++)
+        A.result[i] = c->points[index].p[i];
+}
+/* Draws the cloth where it is (its points are already in world space), from both sides. */
+void ap_cloth_draw(long id, long texture, long material, long r, long g, long b, long a) {
+    if (!in3d())
+        return;
+    Cloth *c = cloth_of(id);
+    Mesh *mesh = c ? mesh_of(c->mesh) : NULL;
+    if (!mesh)
+        return;
+    flush3();
+    int count = c->columns * c->rows;
+    for (int i = 0; i < count; i++) {
+        Vertex3 *v = &c->vertices[i];
+        v->x = c->points[i].p[0], v->y = c->points[i].p[1], v->z = c->points[i].p[2];
+        v->nx = v->ny = v->nz = 0;
+    }
+    for (int row = 0; row + 1 < c->rows; row++)
+        for (int k = 0; k + 1 < c->columns; k++)
+            for (int half = 0; half < 2; half++) {
+                int i = row * c->columns + k;
+                int tri[3] = {i, i + c->columns, i + 1};
+                if (half)
+                    tri[0] = i + 1, tri[1] = i + c->columns, tri[2] = i + c->columns + 1;
+                Vertex3 *p = &c->vertices[tri[0]], *q = &c->vertices[tri[1]], *s = &c->vertices[tri[2]];
+                float e1[3] = {q->x - p->x, q->y - p->y, q->z - p->z};
+                float e2[3] = {s->x - p->x, s->y - p->y, s->z - p->z}, n[3];
+                v3_cross(n, e1, e2);
+                for (int v = 0; v < 3; v++) {
+                    c->vertices[tri[v]].nx += n[0];
+                    c->vertices[tri[v]].ny += n[1];
+                    c->vertices[tri[v]].nz += n[2];
+                }
+            }
+    for (int row = 0; row < c->rows; row++)
+        for (int k = 0; k < c->columns; k++) {
+            Vertex3 *v = &c->vertices[row * c->columns + k];
+            float n[3] = {v->nx, v->ny, v->nz};
+            v3_normalize(n);
+            v->nx = n[0], v->ny = n[1], v->nz = n[2];
+            /* the tangent runs along the columns, as u does */
+            const Vertex3 *next = &c->vertices[row * c->columns + (k + 1 < c->columns ? k + 1 : k)];
+            const Vertex3 *before = &c->vertices[row * c->columns + (k > 0 ? k - 1 : k)];
+            float t[3] = {next->x - before->x, next->y - before->y, next->z - before->z};
+            v3_normalize(t);
+            v->tx = t[0], v->ty = t[1], v->tz = t[2], v->tw = 1;
+        }
+    glBindBuffer_(GL_ARRAY_BUFFER, mesh->vbo);
+    glBufferSubData_(GL_ARRAY_BUFFER, 0, (ptrdiff_t)count * sizeof(Vertex3), c->vertices);
+    AP_COLOR(color);
+    float identity[16];
+    m4_identity(identity);
+    Texture *t = texture_of(texture);
+    Draw3 d = {identity, t ? t->id : white(), color, true, false, false, material_of(material)};
+    bool culling = A.culling;
+    if (culling)
+        glDisable_(GL_CULL_FACE);
+    draw_mesh(mesh, &d, 0);
+    if (culling)
+        glEnable_(GL_CULL_FACE);
+}
+
 /* --- Audio --------------------------------------------------------------------------------- */
 /* The music track (see ap_music_play). */
 static struct {
@@ -4659,6 +7529,7 @@ static struct {
     Sint64 decoded;          /* sample frames decoded since the start of the track */
     Sint64 total;            /* sample frames in the track */
 } M;
+static float music_speed = 1; /* kept from track to track (see ap_music_speed) */
 static bool audio_open(void) {
     if (A.audio)
         return true;
@@ -5157,6 +8028,7 @@ bool ap_music_play(const char *path, double volume, bool loop) {
         return false;
     }
     SDL_SetAudioStreamGain(M.stream, M.volume * A.master_volume);
+    SDL_SetAudioStreamFrequencyRatio(M.stream, music_speed);
     SDL_SetAudioStreamGetCallback(M.stream, music_feed, NULL);
     return true;
 }
@@ -5181,6 +8053,12 @@ void ap_music_volume(double volume) {
     M.volume = (float)fmax(volume, 0);
     if (M.stream)
         SDL_SetAudioStreamGain(M.stream, M.volume * A.master_volume);
+}
+/* How fast the music plays (and how high): 1 as recorded, 2 twice as fast and an octave up. */
+void ap_music_speed(double ratio) {
+    music_speed = (float)fmin(fmax(ratio, 0.01), 100);
+    if (M.stream)
+        SDL_SetAudioStreamFrequencyRatio(M.stream, music_speed);
 }
 /* Seconds into the track that are being heard (decoded, less what waits in the stream). */
 double ap_music_position(void) {

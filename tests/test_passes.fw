@@ -1,0 +1,211 @@
+# Passes: capturing 3D (the light, its depth, and what each surface is), marks, buffers, and
+# full-screen passes that read them.
+import "../aperture.fw" as ap
+import math
+import testing
+
+ap.Canvas? stage = null
+
+function setup_all
+    ap.open("aperture pass tests", 320, 200, ap.HIDDEN + ap.NO_VSYNC)
+    stage = ap.Canvas(200, 120)
+end
+function teardown_all
+    stage = null
+    ap.close()
+end
+function setup
+    ap.frame()
+    var canvas = stage
+    if canvas != null do
+        ap.draw_to(canvas)
+    end
+    ap.no_sky()
+    ap.no_effects()
+    ap.capture(false)
+    ap.after_3d(null)
+    ap.mark(0)
+    ap.shadows(false)
+    ap.lighting(false)
+    ap.clear(ap.BLACK)
+end
+private function channel(int packed, int index) returns int
+    return packed // [16777216, 65536, 256][index] % 256
+end
+private function near(double a, double b, double tolerance = 0.02) returns bool
+    return math.abs(a - b) <= tolerance
+end
+# A wall facing the camera 4 units away, filling the view.
+private function draw_wall(ap.Material? material = null, ap.Color tint = ap.RED)
+    ap.begin_3d(ap.Camera3D(ap.Vec3(0, 0, 4), ap.Vec3(0, 0, 0)))
+    ap.draw_at(ap.cube(20, 20, 0.1), ap.transform(ap.Vec3(0, 0, 0)), material, tint)
+    ap.end_3d()
+end
+# A pass writing what the helpers say about the middle of the scene into a 1x1 buffer.
+private function probe(string expression) returns double[]
+    var out = ap.Buffer(1, 1, ap.BUFFER_FLOAT, false)
+    var p = ap.Pass("vec4 pass(vec2 uv) { return " + expression + "; }")
+    p.run(out)
+    return out.pixel(0, 0)
+end
+
+function test_capture_leaves_the_target_for_passes
+    ap.capture(true)
+    draw_wall()
+    testing.assert(channel(ap.read_pixel(100, 60), 0) < 30)           # nothing drawn yet
+    var size = ap.scene_size()
+    testing.assert_equal(size.x, 200.0)
+    testing.assert_equal(size.y, 120.0)
+    var show = ap.Pass("vec4 pass(vec2 uv) { return vec4(texture(u_scene, uv).rgb, 1.0); }")
+    show.run()
+    var pixel = ap.read_pixel(100, 60)
+    testing.assert(channel(pixel, 0) > 200 and channel(pixel, 1) < 30)  # the red wall
+end
+
+function test_capture_off_draws_directly
+    ap.capture(true)
+    ap.capture(false)
+    draw_wall()
+    testing.assert(channel(ap.read_pixel(100, 60), 0) > 200)
+end
+
+function test_depth_helpers
+    ap.capture(true)
+    draw_wall()
+    var d = probe("vec4(distance_at(vec2(0.5)), view_depth(vec2(0.5)), sky_at(vec2(0.5)) ? 1.0 : 0.0, 1.0)")
+    testing.assert(near(d[0], 3.95, 0.02))                             # to the wall's front
+    testing.assert(near(d[1], 3.95, 0.02))
+    testing.assert_equal(d[2], 0.0)
+    var w = probe("vec4(world_at(vec2(0.5)), 1.0)")
+    testing.assert(near(w[0], 0) and near(w[1], 0) and near(w[2], 0.05))
+    var c = probe("vec4(project(vec3(0.0, 0.0, 0.05)), 1.0)")
+    testing.assert(near(c[0], 0.5) and near(c[1], 0.5))
+end
+
+function test_marks_and_surfaces
+    ap.capture(true)
+    ap.mark(7)
+    draw_wall(ap.Material(ap.WHITE, 1, 0.3))
+    ap.mark(0)
+    testing.assert_equal(ap.current_mark(), 0)
+    var info = probe("vec4(float(mark_at(vec2(0.5))), rough_at(vec2(0.5)), metal_at(vec2(0.5)), 1.0)")
+    testing.assert_equal(info[0], 7.0)
+    testing.assert(near(info[1], 0.3))
+    testing.assert(near(info[2], 1.0))
+    var n = probe("vec4(normal_at(vec2(0.5)), 1.0)")
+    testing.assert(near(n[0], 0, 0.01) and near(n[1], 0, 0.01) and near(n[2], 1, 0.01))
+    # Drawing without a material: rough, not metal, unmarked.
+    draw_wall()
+    info = probe("vec4(float(mark_at(vec2(0.5))), rough_at(vec2(0.5)), metal_at(vec2(0.5)), 1.0)")
+    testing.assert_equal(info[0], 0.0)
+    testing.assert_equal(info[1], 1.0)
+    testing.assert_equal(info[2], 0.0)
+end
+
+function test_marks_beside_each_other
+    ap.capture(true)
+    ap.begin_3d(ap.Camera3D(ap.Vec3(0, 0, 4), ap.Vec3(0, 0, 0)))
+    ap.mark(3)
+    ap.draw(ap.cube(2, 4, 0.1), ap.Vec3(-1, 0, 0))
+    ap.mark(4)
+    ap.draw(ap.cube(2, 4, 0.1), ap.Vec3(1, 0, 0))
+    ap.mark(0)
+    ap.end_3d()
+    testing.assert_equal(probe("vec4(float(mark_at(vec2(0.3, 0.5))))")[0], 3.0)
+    testing.assert_equal(probe("vec4(float(mark_at(vec2(0.7, 0.5))))")[0], 4.0)
+    # Off the edge of both: the sky, with no mark.
+    testing.assert_equal(probe("vec4(float(mark_at(vec2(0.5, 0.98))), sky_at(vec2(0.5, 0.98)) ? 1.0 : 0.0, 0.0, 1.0)")[1], 1.0)
+end
+
+function test_buffers
+    var b = ap.Buffer(16, 8)
+    testing.assert_equal(b.width(), 16)
+    testing.assert_equal(b.height(), 8)
+    b.clear(0.25, 0.5, 2.5, 1)
+    var p = b.pixel(3, 3)
+    testing.assert(near(p[0], 0.25) and near(p[1], 0.5) and near(p[2], 2.5))   # brighter than white
+    b.resize(32, 4)
+    testing.assert_equal(b.width(), 32)
+    testing.assert_equal(b.pixel(1, 1)[2], 0.0)                       # cleared by resizing
+    var color = ap.Buffer(4, 4, ap.BUFFER_COLOR)
+    color.clear(2, 0.5, 0, 1)
+    testing.assert(near(color.pixel(0, 0)[0], 1.0))                    # 8 bits stop at 1
+end
+
+function test_passes_chain_through_buffers
+    var a = ap.Buffer(8, 8)
+    var b = ap.Buffer(8, 8)
+    var fill = ap.Pass("uniform vec3 u_value; vec4 pass(vec2 uv) { return vec4(u_value, 1.0); }")
+    fill.set_vec3("u_value", ap.Vec3(0.2, 0.4, 0.6))
+    fill.run(a)
+    var twice = ap.Pass("vec4 pass(vec2 uv) { return texture(u_input0, uv) * 2.0; }")
+    twice.input(0, a)
+    twice.run(b)
+    var p = b.pixel(4, 4)
+    testing.assert(near(p[0], 0.4) and near(p[1], 0.8) and near(p[2], 1.2))
+    # Adding onto what is there.
+    twice.run(b, ap.BLEND_ADD)
+    testing.assert(near(b.pixel(4, 4)[0], 0.8))
+    # Arrays and ints.
+    var pick = ap.Pass("uniform float u_list[4]; uniform int u_index; vec4 pass(vec2 uv) { return vec4(u_list[u_index]); }")
+    pick.set_array("u_list", 1, [1.0, 2.0, 3.0, 4.0])
+    pick.set_int("u_index", 2)
+    pick.run(a)
+    testing.assert_equal(a.pixel(0, 0)[0], 3.0)
+end
+
+function test_mipmaps_average
+    var b = ap.Buffer(4, 4, ap.BUFFER_FLOAT, true, true)
+    var half = ap.Pass("vec4 pass(vec2 uv) { return vec4(uv.x < 0.5 ? 1.0 : 3.0); }")
+    half.run(b)
+    b.update_mipmaps()
+    var out = ap.Buffer(1, 1, ap.BUFFER_FLOAT, false)
+    var lowest = ap.Pass("vec4 pass(vec2 uv) { return textureLod(u_input0, vec2(0.5), 4.0); }")
+    lowest.input(0, b)
+    lowest.run(out)
+    testing.assert(near(out.pixel(0, 0)[0], 2.0))
+end
+
+function test_passes_refuse_mistakes
+    var a = ap.Buffer(4, 4)
+    var p = ap.Pass("vec4 pass(vec2 uv) { return texture(u_input0, uv); }")
+    p.input(0, a)
+    testing.expect_error(NativeError, function() => p.run(a))
+    testing.expect_error(NativeError, function() => ap.Pass("vec4 pass(vec2 uv) { return nope; }"))
+    ap.begin_3d(ap.Camera3D(ap.Vec3(0, 0, 4), ap.Vec3(0, 0, 0)))
+    testing.expect_error(NativeError, function() => p.run())
+    ap.end_3d()
+end
+
+function test_after_3d_runs_while_capturing
+    int[] calls = [0]
+    ap.after_3d(function()
+        calls[0] += 1
+    end)
+    draw_wall()
+    testing.assert_equal(calls[0], 0)                                 # not capturing
+    ap.capture(true)
+    draw_wall()
+    draw_wall()
+    testing.assert_equal(calls[0], 2)
+    ap.after_3d(null)
+    draw_wall()
+    testing.assert_equal(calls[0], 2)
+end
+
+function test_previous_camera
+    ap.capture(true)
+    draw_wall()
+    ap.frame()
+    var canvas = stage
+    if canvas != null do
+        ap.draw_to(canvas)
+    end
+    # The camera moved right by 1: the middle of the wall was left of the middle before.
+    ap.begin_3d(ap.Camera3D(ap.Vec3(1, 0, 4), ap.Vec3(1, 0, 0)))
+    ap.draw_at(ap.cube(20, 20, 0.1), ap.transform(ap.Vec3(0, 0, 0)), null, ap.RED)
+    ap.end_3d()
+    var prev = probe("vec4(previous_uv(vec2(0.5)), 0.0, 1.0)")
+    testing.assert(prev[0] > 0.6)
+    testing.assert(near(prev[1], 0.5))
+end
