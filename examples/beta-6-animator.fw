@@ -38,17 +38,17 @@ var path = fs.join(__dir__, "beta-6-animator.anim.toml")
 # --- The character ---------------------------------------------------------------------------
 var rig = ap.humanoid()
 var hair = ap.Material(ap.Color(70, 44, 30), 0, 0.7)
-rig.bone("tail_1", "head", ap.Vec3(0, 0.22, -0.12), ap.Vec3(55, 0, 0))
-rig.bone("tail_2", "tail_1", ap.Vec3(0, -0.09, 0))
-rig.bone("tail_3", "tail_2", ap.Vec3(0, -0.09, 0))
-rig.find("tail_3").tip = ap.Vec3(0, -0.08, 0)
+rig.bone("tail_1", "head", <vector3 0 0.22 -0.12>, <vector3 55 0 0>)
+rig.bone("tail_2", "tail_1", <vector3 0 -0.09 0>)
+rig.bone("tail_3", "tail_2", <vector3 0 -0.09 0>)
+rig.find("tail_3").tip = <vector3 0 -0.08 0>
 rig.part("tail_1", ap.limb(0.1, 0.045, 0.04), hair)
 rig.part("tail_2", ap.limb(0.1, 0.04, 0.03), hair)
 rig.part("tail_3", ap.limb(0.09, 0.03, 0.012), hair)
 rig.dangle(["tail_1", "tail_2", "tail_3"], 0.06, 0.05, 9.8)
 var cape = ap.Cloth(9, 12, 0.48, 0.9)
 cape.material = ap.Material(ap.Color(40, 90, 70), 0, 0.85)
-rig.cape(cape, "chest", ap.Vec3(0.17, 0.24, -0.1), ap.Vec3(-0.17, 0.24, -0.1))
+rig.cape(cape, "chest", <vector3 0.17 0.24 -0.1>, <vector3 -0.17 0.24 -0.1>)
 var bones = rig.bone_names()
 
 # --- The clips -------------------------------------------------------------------------------
@@ -123,7 +123,7 @@ function key_here(string bone, int kind) returns int
     end
     return -1
 end
-function value_now(string bone, int kind) returns ap.Vec3
+function value_now(string bone, int kind) returns vector3
     var t = find_track(bone, kind)
     var i = key_here(bone, kind)
     if t != null and i >= 0 do
@@ -131,7 +131,7 @@ function value_now(string bone, int kind) returns ap.Vec3
     end
     return clip().turn_of(bone, playhead) if kind == ap.TRACK_TURN else clip().move_of(bone, playhead)
 end
-function set_key(string bone, int kind, ap.Vec3 value)
+function set_key(string bone, int kind, vector3 value)
     var t = find_track(bone, kind)
     var i = key_here(bone, kind)
     var ease = t.eases[i] if t != null and i >= 0 else ap.EASE_SMOOTH
@@ -149,7 +149,7 @@ var distance = 3.6
 var ground = ap.plane(30, 30)
 var floor_m = ap.Material(ap.Color(150, 150, 156), 0, 0.9)
 var dragging_bone = false
-var last_mouse = ap.Vec2(0, 0)
+var last_mouse = vector2()
 var scrubbing = false
 var panel = 200.0
 var timeline_top = 0.0
@@ -350,15 +350,15 @@ while ap.frame() do
         playhead = snap(playhead)
         if ap.key_down(ap.KEY_LEFT_ALT) or ap.key_down(ap.KEY_M) do
             var v = value_now(selected, ap.TRACK_MOVE)
-            var change = ap.Vec3(d.x * 0.002, -d.y * 0.002, 0) if not shift else ap.Vec3(0, 0, d.x * 0.002)
+            var change = vector3(d.x * 0.002, -d.y * 0.002, 0) if not shift else vector3(0, 0, d.x * 0.002)
             set_key(selected, ap.TRACK_MOVE, v + change)
         else if d.x != 0 or d.y != 0 do
             var v = value_now(selected, ap.TRACK_TURN)
-            var change = ap.Vec3(d.y * 0.5, 0, 0)
+            var change = vector3(d.y * 0.5, 0, 0)
             if shift do
-                change = change + ap.Vec3(0, 0, -d.x * 0.5)
+                change = change + vector3(0, 0, -d.x * 0.5)
             else do
-                change = change + ap.Vec3(0, d.x * 0.5, 0)
+                change = change + vector3(0, d.x * 0.5, 0)
             end
             set_key(selected, ap.TRACK_TURN, v + change)
         end
@@ -367,7 +367,7 @@ while ap.frame() do
     # --- Posing ---
     var c = clip()
     c.sample(rig, playhead)
-    rig.place(ap.Vec3(0, 0, 0), 0)
+    rig.place(vector3(), 0)
     if physics and playing do
         rig.simulate()
     else do
@@ -385,11 +385,11 @@ while ap.frame() do
         end
     end
 
-    var camera = ap.orbit(ap.Vec3(0, 0.95, 0), yaw, pitch, distance)
+    var camera = ap.orbit(<vector3 0 0.95 0>, yaw, pitch, distance)
     ap.clear(ap.Color(70, 76, 90))
     ap.scene_3d(camera, function()
         if not ap.casting_shadows() do
-            ap.draw_material(ground, floor_m, ap.Vec3(0, 0, 0))
+            ap.draw_material(ground, floor_m, vector3())
             ap.grid(20, 0.5, ap.Color(120, 120, 130, 120))
         end
         rig.draw()
@@ -459,7 +459,7 @@ while ap.frame() do
             for t in track.times do
                 var x = timeline_x(t)
                 var y = timeline_top + 58 + (14.0 if kind == ap.TRACK_MOVE else 0.0)
-                ap.polygon([ap.Vec2(x, y - 6), ap.Vec2(x + 6, y), ap.Vec2(x, y + 6), ap.Vec2(x - 6, y)],
+                ap.polygon([vector2(x, y - 6), vector2(x + 6, y), vector2(x, y + 6), vector2(x - 6, y)],
                     ap.Color(255, 200, 80) if kind == ap.TRACK_TURN else ap.Color(120, 200, 255))
             end
         end

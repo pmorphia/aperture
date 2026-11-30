@@ -34,7 +34,7 @@ function setup
     ap.lighting(false)
     ap.shadows(false)
     ap.ambient(ap.Color(90, 90, 90))
-    ap.sun(ap.Vec3(-0.4, -1, -0.6), ap.Color(204, 204, 204))
+    ap.sun(<vector3 -0.4 -1 -0.6>, ap.Color(204, 204, 204))
 end
 private function pixel(double x, double y) returns int
     return ap.read_pixel(x, y)
@@ -52,12 +52,12 @@ private function brightness(int packed) returns int
     return channel(packed, 0) + channel(packed, 1) + channel(packed, 2)
 end
 private function front() returns ap.Camera3D
-    return ap.Camera3D(ap.Vec3(0, 0, 5), ap.Vec3(0, 0, 0))
+    return ap.Camera3D(<vector3 0 0 5>, vector3())
 end
 private function draw_cube(ap.Material material)
     ap.clear(ap.BLACK)
     ap.begin_3d(front())
-    ap.draw_material(ap.cube(2, 2, 2), material, ap.Vec3(0, 0, 0))
+    ap.draw_material(ap.cube(2, 2, 2), material, vector3())
     ap.end_3d()
 end
 
@@ -72,11 +72,11 @@ function test_materials
     # ambient light.
     ap.lighting(true)
     ap.ambient(ap.Color(50, 50, 50))
-    ap.sun(ap.Vec3(0, 0, -1), ap.WHITE)
+    ap.sun(<vector3 0 0 -1>, ap.WHITE)
     var white = ap.Material(ap.WHITE, 0, 1)
     draw_cube(white)
     testing.assert(brightness(pixel(100, 60)) > 3 * 240)
-    ap.sun(ap.Vec3(0, 0, 1), ap.WHITE)
+    ap.sun(<vector3 0 0 1>, ap.WHITE)
     draw_cube(white)
     testing.assert(near_color(pixel(100, 60), ap.Color(50, 50, 50), 6))
 
@@ -90,7 +90,7 @@ function test_materials
     ap.ambient(ap.BLACK)
 
     # A normal map tilted away from the sun darkens the face; a flat one leaves it as it was.
-    ap.sun(ap.Vec3(0, 0, -1), ap.WHITE)
+    ap.sun(<vector3 0 0 -1>, ap.WHITE)
     var flat = ap.make_texture(2, 2, function(int x, int y) returns ap.Color
         return ap.Color(128, 128, 255)
     end)
@@ -132,8 +132,8 @@ function test_materials
     glass.transparent(true)
     ap.clear(ap.BLACK)
     ap.begin_3d(front())
-    ap.draw(ap.cube(2, 2, 2), ap.Vec3(0, 0, -2), ap.RED)
-    ap.draw_material(ap.cube(1, 1, 1), glass, ap.Vec3(0, 0, 1))
+    ap.draw(ap.cube(2, 2, 2), <vector3 0 0 -2>, ap.RED)
+    ap.draw_material(ap.cube(1, 1, 1), glass, <vector3 0 0 1>)
     ap.end_3d()
     var mixed = pixel(100, 60)
     testing.assert(channel(mixed, 0) > 100 and channel(mixed, 0) < 160)
@@ -144,12 +144,12 @@ function test_materials
     sheet.unlit(true)
     ap.clear(ap.BLACK)
     ap.begin_3d(front())
-    ap.draw_material(ap.plane(2, 2), sheet, ap.Vec3(0, 0, 0), ap.Vec3(-90, 0, 0))
+    ap.draw_material(ap.plane(2, 2), sheet, vector3(), <vector3 -90 0 0>)
     ap.end_3d()
     testing.assert_equal(pixel(100, 60), ap.BLACK.packed())
     sheet.two_sided(true)
     ap.begin_3d(front())
-    ap.draw_material(ap.plane(2, 2), sheet, ap.Vec3(0, 0, 0), ap.Vec3(-90, 0, 0))
+    ap.draw_material(ap.plane(2, 2), sheet, vector3(), <vector3 -90 0 0>)
     ap.end_3d()
     testing.assert(near_color(pixel(100, 60), ap.GREEN))
     red.free()
@@ -157,10 +157,10 @@ function test_materials
 end
 
 function test_instancing
-    var a = ap.transform(ap.Vec3(1, 2, 3), ap.Vec3(10, 20, 30), ap.Vec3(2, 3, 4))
-    var b = ap.Mat4.translation(ap.Vec3(1, 2, 3)) * ap.Mat4.rotation(ap.Vec3(0, 0, 1), 30) *
-        ap.Mat4.rotation(ap.Vec3(0, 1, 0), 20) * ap.Mat4.rotation(ap.Vec3(1, 0, 0), 10) *
-        ap.Mat4.scaling(ap.Vec3(2, 3, 4))
+    var a = ap.transform(<vector3 1 2 3>, <vector3 10 20 30>, <vector3 2 3 4>)
+    var b = ap.Mat4.translation(<vector3 1 2 3>) * ap.Mat4.rotation(<vector3 0 0 1>, 30) *
+        ap.Mat4.rotation(<vector3 0 1 0>, 20) * ap.Mat4.rotation(<vector3 1 0 0>, 10) *
+        ap.Mat4.scaling(<vector3 2 3 4>)
     for row in 0..<4 do
         for column in 0..<4 do
             testing.assert(close_to(a.at(row, column), b.at(row, column)))
@@ -168,13 +168,13 @@ function test_instancing
     end
 
     var cube = ap.cube(1, 1, 1)
-    ap.Mat4[] places = [ap.transform(ap.Vec3(-2, 0, 0)), ap.transform(ap.Vec3(0, 0, 0)),
-        ap.transform(ap.Vec3(2, 0, 0))]
+    ap.Mat4[] places = [ap.transform(<vector3 -2 0 0>), ap.transform(vector3()),
+        ap.transform(<vector3 2 0 0>)]
     ap.Color[] colors = [ap.RED, ap.GREEN, ap.BLUE]
     ap.begin_3d(front())
     ap.draw_many(cube, places, null, colors)
-    var left = ap.project(ap.Vec3(-2, 0, 0))
-    var right = ap.project(ap.Vec3(2, 0, 0))
+    var left = ap.project(<vector3 -2 0 0>)
+    var right = ap.project(<vector3 2 0 0>)
     ap.end_3d()
     testing.assert(near_color(pixel(left.x, left.y), ap.RED))
     testing.assert(near_color(pixel(100, 60), ap.GREEN))
@@ -186,10 +186,10 @@ function test_instancing
     ap.clear(ap.BLACK)
     ap.begin_3d(front())
     ap.push_3d()
-    ap.translate_3d(ap.Vec3(0, 1, 0))
+    ap.translate_3d(<vector3 0 1 0>)
     ap.draw_many(cube, places, null, [], ap.YELLOW)
     ap.pop_3d()
-    var raised = ap.project(ap.Vec3(2, 1, 0))
+    var raised = ap.project(<vector3 2 1 0>)
     ap.end_3d()
     testing.assert(near_color(pixel(raised.x, raised.y), ap.YELLOW))
     testing.assert_equal(pixel(100, 75), ap.BLACK.packed())
@@ -197,8 +197,8 @@ function test_instancing
     # Many instances in one draw, with a material.
     ap.Mat4[] crowd = []
     for i in 0..<5000 do
-        crowd.push(ap.transform(ap.Vec3(double(i % 100) * 0.1 - 5, double(i // 100) * 0.1 - 2.5,
-            -1), ap.Vec3(0, 0, 0), ap.Vec3(0.1, 0.1, 0.1)))
+        crowd.push(ap.transform(vector3(double(i % 100) * 0.1 - 5, double(i // 100) * 0.1 - 2.5,
+            -1), vector3(), <vector3 0.1 0.1 0.1>))
     end
     var blue = ap.Material(ap.BLUE)
     blue.unlit(true)
@@ -214,12 +214,12 @@ end
 function test_shadows
     var ground = ap.plane(10, 10)
     var block = ap.cube(1, 1, 1)
-    var camera = ap.Camera3D(ap.Vec3(0, 5, 5), ap.Vec3(0, 0, 0))
+    var camera = ap.Camera3D(<vector3 0 5 5>, vector3())
     ap.lighting(true)
     ap.ambient(ap.Color(60, 60, 60))
-    ap.sun(ap.Vec3(0, -1, 0), ap.WHITE)
+    ap.sun(<vector3 0 -1 0>, ap.WHITE)
 
-    testing.expect_error(NativeError, function() => ap.begin_shadows(ap.Vec3(0, 0, 0)))
+    testing.expect_error(NativeError, function() => ap.begin_shadows(vector3()))
     ap.shadows(true, 1024, 1)
     testing.assert(ap.shadows_on())
     var casting = false
@@ -227,16 +227,16 @@ function test_shadows
         if ap.casting_shadows() do
             casting = true
         end
-        ap.draw(ground, ap.Vec3(0, 0, 0))
-        ap.draw(block, ap.Vec3(0, 2, 0))
-        ap.line_3d(ap.Vec3(0, 0, 0), ap.Vec3(0, 3, 0), ap.RED)
+        ap.draw(ground, vector3())
+        ap.draw(block, <vector3 0 2 0>)
+        ap.line_3d(vector3(), <vector3 0 3 0>, ap.RED)
     end
     ap.scene_3d(camera, scene)
     testing.assert(casting)
     testing.assert(not ap.casting_shadows())
     ap.begin_3d(camera)
-    var under = ap.project(ap.Vec3(0, 0, 0.2))
-    var open = ap.project(ap.Vec3(2.5, 0, 0.2))
+    var under = ap.project(<vector3 0 0 0.2>)
+    var open = ap.project(<vector3 2.5 0 0.2>)
     ap.end_3d()
     var shaded = brightness(pixel(under.x + 3, under.y))
     var sunny = brightness(pixel(open.x, open.y))
@@ -256,13 +256,13 @@ function test_shadows
     testing.assert(brightness(pixel(under.x + 3, under.y)) > 3 * 240)
     ap.shadows(true, 512, 1)
     ap.clear(ap.BLACK)
-    ap.begin_shadows(ap.Vec3(0, 0, 0), 6)
+    ap.begin_shadows(vector3(), 6)
     testing.expect_error(NativeError, function() => ap.begin_3d(camera))
-    testing.expect_error(NativeError, function() => ap.begin_shadows(ap.Vec3(0, 0, 0)))
-    ap.draw(block, ap.Vec3(0, 2, 0))
+    testing.expect_error(NativeError, function() => ap.begin_shadows(vector3()))
+    ap.draw(block, <vector3 0 2 0>)
     ap.end_shadows()
     ap.begin_3d(camera)
-    ap.draw(ground, ap.Vec3(0, 0, 0))
+    ap.draw(ground, vector3())
     ap.end_3d()
     testing.assert(brightness(pixel(under.x + 3, under.y)) < 3 * 80)
 
@@ -274,7 +274,7 @@ function test_shadows
     end
     ap.clear(ap.BLACK)
     ap.begin_3d(camera)
-    ap.draw(ground, ap.Vec3(0, 0, 0))
+    ap.draw(ground, vector3())
     ap.end_3d()
     testing.assert(brightness(pixel(under.x + 3, under.y)) > 3 * 240)
     ap.shadows(false)
@@ -287,22 +287,22 @@ function test_gltf_binary
     var green = ap.Color(0, 255, 0)
     var blue = ap.Color(0, 0, 255)
     testing.assert_equal(tiles.triangles(), 2)
-    testing.assert(tiles.low() == ap.Vec3(1.5, -0.5, 0))
-    testing.assert(tiles.high() == ap.Vec3(2.5, 0.5, 0))
-    testing.assert(tiles.size() == ap.Vec3(1, 1, 0))
+    testing.assert(tiles.low() == <vector3 1.5 -0.5 0>)
+    testing.assert(tiles.high() == <vector3 2.5 0.5 0>)
+    testing.assert(tiles.size() == <vector3 1 1 0>)
     testing.assert_equal(tiles.nodes().length, 2)
     testing.assert_equal(tiles.animations().length, 0)
     testing.assert_equal(tiles.materials().length, 1)
-    testing.assert(tiles.node_position("tile") == ap.Vec3(2, 0, 0))
+    testing.assert(tiles.node_position("tile") == <vector3 2 0 0>)
 
     # The embedded 2x2 image: red and green on top, blue and white below.
-    var camera = ap.Camera3D(ap.Vec3(2, 0, 3), ap.Vec3(2, 0, 0))
+    var camera = ap.Camera3D(<vector3 2 0 3>, <vector3 2 0 0>)
     ap.begin_3d(camera)
-    ap.draw_model(tiles, ap.Vec3(0, 0, 0))
-    var top_left = ap.project(ap.Vec3(1.75, 0.25, 0))
-    var top_right = ap.project(ap.Vec3(2.25, 0.25, 0))
-    var bottom_left = ap.project(ap.Vec3(1.75, -0.25, 0))
-    var bottom_right = ap.project(ap.Vec3(2.25, -0.25, 0))
+    ap.draw_model(tiles, vector3())
+    var top_left = ap.project(<vector3 1.75 0.25 0>)
+    var top_right = ap.project(<vector3 2.25 0.25 0>)
+    var bottom_left = ap.project(<vector3 1.75 -0.25 0>)
+    var bottom_right = ap.project(<vector3 2.25 -0.25 0>)
     ap.end_3d()
     testing.assert(near_color(pixel(top_left.x, top_left.y), red))
     testing.assert(near_color(pixel(top_right.x, top_right.y), green))
@@ -314,14 +314,14 @@ function test_gltf_binary
     purple.unlit(true)
     ap.clear(ap.BLACK)
     ap.begin_3d(camera)
-    ap.draw_model(tiles, ap.Vec3(0, 0, 0), ap.WHITE, ap.Vec3(0, 0, 0), ap.Vec3(1, 1, 1), purple)
+    ap.draw_model(tiles, vector3(), ap.WHITE, vector3(), <vector3 1 1 1>, purple)
     ap.end_3d()
     testing.assert(near_color(pixel(top_left.x, top_left.y), ap.PURPLE))
     var own = tiles.materials()[0]
     own.color(ap.Color(255, 0, 0))
     ap.clear(ap.BLACK)
     ap.begin_3d(camera)
-    ap.draw_model(tiles, ap.Vec3(0, 0, 0))
+    ap.draw_model(tiles, vector3())
     ap.end_3d()
     testing.assert_equal(pixel(top_right.x, top_right.y), ap.BLACK.packed())
     own.free()
@@ -349,11 +349,11 @@ function test_skinning_and_animation
     testing.assert(swing.at("swish", 18))
     testing.assert_equal(swing.seconds(31), 0.5)
 
-    var camera = ap.Camera3D(ap.Vec3(0, 1, 6), ap.Vec3(0, 1, 0))
+    var camera = ap.Camera3D(<vector3 0 1 6>, <vector3 0 1 0>)
     ap.begin_3d(camera)
-    ap.draw_model(bend, ap.Vec3(0, 0, 0))
-    var tip = ap.project(ap.Vec3(0, 1.8, 0))
-    var bent_tip = ap.project(ap.Vec3(-0.8, 1.0, 0))
+    ap.draw_model(bend, vector3())
+    var tip = ap.project(<vector3 0 1.8 0>)
+    var bent_tip = ap.project(<vector3 -0.8 1.0 0>)
     ap.end_3d()
     testing.assert(near_color(pixel(tip.x, tip.y), ap.Color(255, 0, 0), 1))
     testing.assert_equal(pixel(bent_tip.x, bent_tip.y), ap.BLACK.packed())
@@ -362,10 +362,10 @@ function test_skinning_and_animation
     bend.play("Bend", 1, false)
     var turn = bend.node_rotation("upper")
     testing.assert(close_to(turn.z, math.sqrt(0.5)) and close_to(turn.w, math.sqrt(0.5)))
-    testing.assert(bend.node_position("upper") == ap.Vec3(0, 1, 0))
+    testing.assert(bend.node_position("upper") == <vector3 0 1 0>)
     ap.clear(ap.BLACK)
     ap.begin_3d(camera)
-    ap.draw_model(bend, ap.Vec3(0, 0, 0))
+    ap.draw_model(bend, vector3())
     ap.end_3d()
     testing.assert_equal(pixel(tip.x, tip.y), ap.BLACK.packed())
     testing.assert(near_color(pixel(bent_tip.x, bent_tip.y), ap.Color(255, 0, 0), 1))
@@ -398,22 +398,22 @@ function test_skinning_and_animation
     testing.assert(close_to(bend.node_rotation("upper").w, 1))
 
     # Nodes can be posed by hand, and node transforms follow.
-    bend.turn_node("upper", ap.Quat.from_axis_angle(ap.Vec3(0, 0, 1), 90))
-    bend.move_node("root", ap.Vec3(0, 0, 3))
-    testing.assert(bend.node_position("upper") == ap.Vec3(0, 1, 3))
+    bend.turn_node("upper", ap.Quat.from_axis_angle(<vector3 0 0 1>, 90))
+    bend.move_node("root", <vector3 0 0 3>)
+    testing.assert(bend.node_position("upper") == <vector3 0 1 3>)
     var hand = bend.node_transform("upper")
-    testing.assert(close_to(hand.transform_point(ap.Vec3(0, 1, 0)).x, -1))
+    testing.assert(close_to(hand.transform_point(<vector3 0 1 0>).x, -1))
 
     # Skinned models draw in instances, all in one pose, and cast shadows.
     bend.rest()
     ap.shadows(true, 512, 1)
     ap.clear(ap.BLACK)
     ap.scene_3d(camera, function()
-        ap.draw_model_many(bend, [ap.transform(ap.Vec3(-1.5, 0, 0)), ap.transform(ap.Vec3(1.5,
+        ap.draw_model_many(bend, [ap.transform(<vector3 -1.5 0 0>), ap.transform(vector3(1.5,
             0, 0))])
     end)
     ap.begin_3d(camera)
-    var left = ap.project(ap.Vec3(-1.5, 1.8, 0))
+    var left = ap.project(<vector3 -1.5 1.8 0>)
     ap.end_3d()
     testing.assert(near_color(pixel(left.x, left.y), ap.Color(255, 0, 0), 1))
     ap.shadows(false)
@@ -423,17 +423,17 @@ function test_obj_with_materials
     var crate = ap.load_model(models + "crate.obj")
     testing.assert_equal(crate.triangles(), 12)
     testing.assert_equal(crate.materials().length, 2)
-    testing.assert(crate.low() == ap.Vec3(-0.5, -0.5, -0.5))
-    var camera = ap.Camera3D(ap.Vec3(0, 0, 3), ap.Vec3(0, 0, 0))
+    testing.assert(crate.low() == <vector3 -0.5 -0.5 -0.5>)
+    var camera = ap.Camera3D(<vector3 0 0 3>, vector3())
     ap.begin_3d(camera)
-    ap.draw_model(crate, ap.Vec3(0, 0, 0))
+    ap.draw_model(crate, vector3())
     ap.end_3d()
     # The front face is "wood", textured by crate.png.
     testing.assert(near_color(pixel(100, 60), ap.Color(0, 200, 255)))
     # The top is "metal": orange, metallic.
     ap.clear(ap.BLACK)
-    ap.begin_3d(ap.Camera3D(ap.Vec3(0, 3, 0.01), ap.Vec3(0, 0, 0)))
-    ap.draw_model(crate, ap.Vec3(0, 0, 0))
+    ap.begin_3d(ap.Camera3D(<vector3 0 3 0.01>, vector3()))
+    ap.draw_model(crate, vector3())
     ap.end_3d()
     testing.assert(near_color(pixel(100, 60), ap.Color(255, 128, 0), 3))
     # load_mesh still reads the geometry alone.

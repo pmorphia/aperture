@@ -242,8 +242,8 @@ function test_frame_data
     testing.assert(jab.done(18) and not jab.done(17))
     # Boxes mirror for a character facing left.
     var box = jab.hitboxes(5)[0]
-    var right = box.placed(ap.Vec2(100, 200), 1)
-    var left = box.placed(ap.Vec2(100, 200), -1)
+    var right = box.placed(<vector2 100 200>, 1)
+    var left = box.placed(<vector2 100 200>, -1)
     testing.assert_equal(right.x, 120.0)
     testing.assert_equal(left.x, 40.0)
     testing.assert_equal(left.y, 140.0)

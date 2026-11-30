@@ -9,10 +9,10 @@ import testing
 private function near(double a, double b, double tolerance = 0.001) returns bool
     return math.abs(a - b) <= tolerance
 end
-private function near3(ap.Vec3 a, ap.Vec3 b, double tolerance = 0.001) returns bool
+private function near3(vector3 a, vector3 b, double tolerance = 0.001) returns bool
     return (a - b).length() <= tolerance
 end
-private function finite(ap.Vec3 v) returns bool
+private function finite(vector3 v) returns bool
     return math.is_finite(v.x) and math.is_finite(v.y) and math.is_finite(v.z)
 end
 string models = "tests/models/"
@@ -32,24 +32,24 @@ end
 # An arm: a shoulder at (0, 1, 0), an elbow 0.5 below, a wrist 0.5 below that.
 private function arm() returns ap.Rig
     var rig = ap.Rig()
-    rig.bone("shoulder", "", ap.Vec3(0, 1, 0))
-    rig.bone("elbow", "shoulder", ap.Vec3(0, -0.5, 0))
-    rig.bone("wrist", "elbow", ap.Vec3(0, -0.5, 0))
-    rig.find("wrist").tip = ap.Vec3(0, -0.1, 0)
+    rig.bone("shoulder", "", <vector3 0 1 0>)
+    rig.bone("elbow", "shoulder", <vector3 0 -0.5 0>)
+    rig.bone("wrist", "elbow", <vector3 0 -0.5 0>)
+    rig.find("wrist").tip = <vector3 0 -0.1 0>
     return rig
 end
 
 function test_euler_round_trip
-    for degrees in [ap.Vec3(10, 20, 30), ap.Vec3(-45, 80, 5), ap.Vec3(170, -30, 60), ap.Vec3(0, 0, 0)] do
+    for degrees in [<vector3 10 20 30>, <vector3 -45 80 5>, <vector3 170 -30 60>, vector3()] do
         var back = ap.euler_of(ap.euler(degrees))
         # The same rotation, whatever angles name it.
         testing.assert(math.abs(ap.euler(back).dot(ap.euler(degrees))) > 0.99999)
     end
-    testing.assert(near3(ap.euler_of(ap.euler(ap.Vec3(10, 20, 30))), ap.Vec3(10, 20, 30)))
+    testing.assert(near3(ap.euler_of(ap.euler(<vector3 10 20 30>)), <vector3 10 20 30>))
     # x first, then y, then z, as draw() turns things.
-    var m = ap.euler(ap.Vec3(30, 40, 50)).to_matrix()
-    var t = ap.transform(ap.Vec3(0, 0, 0), ap.Vec3(30, 40, 50))
-    testing.assert(near3(m.transform_point(ap.Vec3(1, 2, 3)), t.transform_point(ap.Vec3(1, 2, 3))))
+    var m = ap.euler(<vector3 30 40 50>).to_matrix()
+    var t = ap.transform(vector3(), <vector3 30 40 50>)
+    testing.assert(near3(m.transform_point(<vector3 1 2 3>), t.transform_point(<vector3 1 2 3>)))
 end
 
 function test_easing_curves
@@ -94,51 +94,51 @@ function test_springs_settle
     var lazy = ap.Spring(0, 8, 1)
     lazy.update(5, 2)
     testing.assert(math.is_finite(lazy.value) and lazy.value <= 5.0001)
-    var v = ap.Spring3(ap.Vec3(0, 0, 0), 4, 1)
+    var v = ap.Spring3(vector3(), 4, 1)
     for i in 0..<240 do
-        v.update(ap.Vec3(1, 2, 3), 1.0 / 60)
+        v.update(<vector3 1 2 3>, 1.0 / 60)
     end
-    testing.assert(near3(v.value, ap.Vec3(1, 2, 3), 0.01))
+    testing.assert(near3(v.value, <vector3 1 2 3>, 0.01))
 end
 
 function test_clip_keys_and_curves
     var rig = arm()
     var clip = ap.Clip("swing", 2, false)
-    clip.key("elbow", 0, ap.Vec3(0, 0, 0), ap.EASE_LINEAR)
-    clip.key("elbow", 1, ap.Vec3(90, 0, 0), ap.EASE_LINEAR)
-    clip.key("elbow", 2, ap.Vec3(0, 0, 0))
+    clip.key("elbow", 0, vector3(), ap.EASE_LINEAR)
+    clip.key("elbow", 1, <vector3 90 0 0>, ap.EASE_LINEAR)
+    clip.key("elbow", 2, vector3())
     clip.sample(rig, 0.5)
-    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), ap.Vec3(45, 0, 0), 0.01))
+    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), <vector3 45 0 0>, 0.01))
     # Keys are passed through exactly.
     clip.sample(rig, 1)
-    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), ap.Vec3(90, 0, 0), 0.01))
+    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), <vector3 90 0 0>, 0.01))
     # Past the end of a clip that does not loop, it holds.
     clip.sample(rig, 5)
-    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), ap.Vec3(0, 0, 0), 0.01))
+    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), vector3(), 0.01))
     # A key replaces the one at the same time; keys stay in order.
-    clip.key("elbow", 1, ap.Vec3(60, 0, 0), ap.EASE_LINEAR)
-    clip.key("elbow", 0.25, ap.Vec3(10, 0, 0), ap.EASE_LINEAR)
+    clip.key("elbow", 1, <vector3 60 0 0>, ap.EASE_LINEAR)
+    clip.key("elbow", 0.25, <vector3 10 0 0>, ap.EASE_LINEAR)
     testing.assert_equal(string(clip.key_times("elbow")), string([0.0, 0.25, 1.0, 2.0]))
     # Step holds until the next key.
     var steps = ap.Clip("steps", 1, false)
-    steps.move("shoulder", 0, ap.Vec3(0, 0, 0), ap.EASE_STEP)
-    steps.move("shoulder", 0.5, ap.Vec3(1, 0, 0), ap.EASE_STEP)
+    steps.move("shoulder", 0, vector3(), ap.EASE_STEP)
+    steps.move("shoulder", 0.5, <vector3 1 0 0>, ap.EASE_STEP)
     steps.sample(rig, 0.49)
-    testing.assert(near3(rig.pose.moves[0], ap.Vec3(0, 0, 0)))
+    testing.assert(near3(rig.pose.moves[0], vector3()))
     steps.sample(rig, 0.5)
-    testing.assert(near3(rig.pose.moves[0], ap.Vec3(1, 0, 0)))
+    testing.assert(near3(rig.pose.moves[0], <vector3 1 0 0>))
     # Smooth keys flow through without overshooting a straight run of values.
     var flow = ap.Clip("flow", 3, false)
     for i in 0..3 do
-        flow.move("shoulder", double(i), ap.Vec3(double(i), 0, 0))
+        flow.move("shoulder", double(i), vector3(i, 0, 0))
     end
     flow.sample(rig, 1.5)
     testing.assert(near(rig.pose.moves[0].x, 1.5, 0.01))
     # Loops wrap around; a key at the very end is the same moment as the start.
     var loop = ap.Clip("loop", 1, true)
-    loop.move("shoulder", 0, ap.Vec3(0, 0, 0))
-    loop.move("shoulder", 0.5, ap.Vec3(1, 0, 0))
-    loop.move("shoulder", 1, ap.Vec3(0, 0, 0))
+    loop.move("shoulder", 0, vector3())
+    loop.move("shoulder", 0.5, <vector3 1 0 0>)
+    loop.move("shoulder", 1, vector3())
     for t in [0.0, 0.25, 1.0, 1.25, -0.75] do
         loop.sample(rig, t)
         testing.assert(finite(rig.pose.moves[0]))
@@ -147,7 +147,7 @@ function test_clip_keys_and_curves
     testing.assert(near(rig.pose.moves[0].x, 1, 0.001))
     # Bones it does not key are left at rest; unknown bones are ignored.
     var other = ap.Clip("other", 1)
-    other.key("nobody", 0, ap.Vec3(10, 0, 0))
+    other.key("nobody", 0, <vector3 10 0 0>)
     other.sample(rig, 0)
     testing.assert(not rig.pose.keyed[0])
 end
@@ -168,26 +168,26 @@ end
 
 function test_mirrored_clips
     var clip = ap.Clip("lean", 1, true)
-    clip.key("arm_l", 0, ap.Vec3(10, 20, 30))
-    clip.move("hips", 0, ap.Vec3(0.1, 0.2, 0.3))
+    clip.key("arm_l", 0, <vector3 10 20 30>)
+    clip.move("hips", 0, <vector3 0.1 0.2 0.3>)
     clip.event(0.25, "step")
     var mirror = clip.mirrored("_l", "_r", 0.5)
     testing.assert_equal(mirror.bones().contains("arm_r"), true)
     testing.assert_equal(mirror.bones().contains("arm_l"), false)
-    testing.assert(near3(mirror.turn_of("arm_r", 0.5), ap.Vec3(10, -20, -30), 0.01))
-    testing.assert(near3(mirror.move_of("hips", 0.5), ap.Vec3(-0.1, 0.2, 0.3)))
+    testing.assert(near3(mirror.turn_of("arm_r", 0.5), <vector3 10 -20 -30>, 0.01))
+    testing.assert(near3(mirror.move_of("hips", 0.5), <vector3 -0.1 0.2 0.3>))
     testing.assert(near(mirror.event_times[0], 0.75))
 end
 
 function test_clips_save_and_load
     var a = ap.Clip("wave hello", 1.25, true)
-    a.key("arm", 0, ap.Vec3(0, 0, -150))
-    a.key("arm", 0.6, ap.Vec3(-10.5, 0, -140), ap.EASE_IN_OUT)
-    a.move("hips", 0.3, ap.Vec3(0, -0.02, 0), ap.EASE_BACK)
-    a.grow("head", 0.3, ap.Vec3(1, 1.2, 1))
+    a.key("arm", 0, <vector3 0 0 -150>)
+    a.key("arm", 0.6, <vector3 -10.5 0 -140>, ap.EASE_IN_OUT)
+    a.move("hips", 0.3, <vector3 0 -0.02 0>, ap.EASE_BACK)
+    a.grow("head", 0.3, <vector3 1 1.2 1>)
     a.event(0.3, "whoosh")
     var b = ap.Clip("jump", 0.5, false)
-    b.key("leg", 0.1, ap.Vec3(-30, 0, 0))
+    b.key("leg", 0.1, <vector3 -30 0 0>)
     var path = fs.join(fs.temp_dir(), "aperture-test.anim.toml")
     ap.save_clips(path, [a, b])
     var loaded = ap.load_clips(path)
@@ -196,7 +196,7 @@ function test_clips_save_and_load
     testing.assert(near(c.length, 1.25))
     testing.assert(c.loop)
     testing.assert_equal(string(c.event_names), string(["whoosh"]))
-    testing.assert(near3(c.turn_of("arm", 0.6), ap.Vec3(-10.5, 0, -140), 0.01))
+    testing.assert(near3(c.turn_of("arm", 0.6), <vector3 -10.5 0 -140>, 0.01))
     for t in c.tracks do
         if t.bone == "arm" do
             testing.assert_equal(string(t.eases), string([ap.EASE_SMOOTH, ap.EASE_IN_OUT]))
@@ -213,49 +213,49 @@ end
 
 function test_rig_places_bones
     var rig = arm()
-    rig.place(ap.Vec3(10, 0, 0), 90, 2)
-    testing.assert(near3(rig.position("shoulder"), ap.Vec3(10, 2, 0)))
-    testing.assert(near3(rig.position("wrist"), ap.Vec3(10, 0, 0)))
-    rig.turn("shoulder", ap.Vec3(0, 0, 90))                        # the arm swings out sideways
-    testing.assert(near3(rig.position("wrist", ap.Vec3(0, 0, 0)), ap.Vec3(10, 2, -2)))
-    testing.assert(near3(rig.direction("shoulder", ap.Vec3(0, -1, 0)), ap.Vec3(0, 0, -1)))
+    rig.place(<vector3 10 0 0>, 90, 2)
+    testing.assert(near3(rig.position("shoulder"), <vector3 10 2 0>))
+    testing.assert(near3(rig.position("wrist"), <vector3 10 0 0>))
+    rig.turn("shoulder", <vector3 0 0 90>)                        # the arm swings out sideways
+    testing.assert(near3(rig.position("wrist", vector3()), <vector3 10 2 -2>))
+    testing.assert(near3(rig.direction("shoulder", <vector3 0 -1 0>), <vector3 0 0 -1>))
     rig.rest()
-    testing.assert(near3(rig.position("wrist"), ap.Vec3(10, 0, 0)))
+    testing.assert(near3(rig.position("wrist"), <vector3 10 0 0>))
     testing.assert_equal(string(rig.below("elbow")), string([false, true, true]))
     testing.expect_error(ValueError, function() => rig.find("knee"))
     testing.expect_error(ValueError, function() => rig.bone("elbow"))
     # Each rig has a pose of its own.
     var other = arm()
-    other.turn("elbow", ap.Vec3(45, 0, 0))
+    other.turn("elbow", <vector3 45 0 0>)
     testing.assert(not rig.pose.keyed[1])
 end
 
 function test_poses_blend_and_add
     var a = ap.Pose(2)
     var b = ap.Pose(2)
-    b.turns[0] = ap.euler(ap.Vec3(90, 0, 0))
-    b.moves[1] = ap.Vec3(2, 0, 0)
+    b.turns[0] = ap.euler(<vector3 90 0 0>)
+    b.moves[1] = <vector3 2 0 0>
     b.keyed[0] = true
     b.keyed[1] = true
     var mixed = ap.Pose(2)
     mixed.copy_from(a)
     mixed.blend(b, 0.5)
-    testing.assert(near3(ap.euler_of(mixed.turns[0]), ap.Vec3(45, 0, 0), 0.01))
-    testing.assert(near3(mixed.moves[1], ap.Vec3(1, 0, 0)))
+    testing.assert(near3(ap.euler_of(mixed.turns[0]), <vector3 45 0 0>, 0.01))
+    testing.assert(near3(mixed.moves[1], <vector3 1 0 0>))
     var masked = ap.Pose(2)
     masked.blend(b, 1, [false, true])
-    testing.assert(near3(ap.euler_of(masked.turns[0]), ap.Vec3(0, 0, 0), 0.01))
+    testing.assert(near3(ap.euler_of(masked.turns[0]), vector3(), 0.01))
     var added = ap.Pose(2)
-    added.turns[0] = ap.euler(ap.Vec3(10, 0, 0))
+    added.turns[0] = ap.euler(<vector3 10 0 0>)
     added.add(b, 0.5)
-    testing.assert(near3(ap.euler_of(added.turns[0]), ap.Vec3(55, 0, 0), 0.01))
+    testing.assert(near3(ap.euler_of(added.turns[0]), <vector3 55 0 0>, 0.01))
 end
 
 function test_two_bone_reach
     var rig = arm()
-    rig.turn("elbow", ap.Vec3(-20, 0, 0))                            # a slight bend to start
-    var target = ap.Vec3(0.3, 0.6, 0.4)
-    testing.assert(rig.reach("shoulder", "elbow", "wrist", target, ap.Vec3(0, 1, 2)))
+    rig.turn("elbow", <vector3 -20 0 0>)                            # a slight bend to start
+    var target = <vector3 0.3 0.6 0.4>
+    testing.assert(rig.reach("shoulder", "elbow", "wrist", target, <vector3 0 1 2>))
     testing.assert(near3(rig.position("wrist"), target, 0.002))
     # The bones keep their lengths.
     testing.assert(near((rig.position("elbow") - rig.position("shoulder")).length(), 0.5))
@@ -266,63 +266,63 @@ function test_two_bone_reach
     out = out - line * out.dot(line)
     testing.assert(out.z > 0)
     # Out of reach: stretches straight toward it and says so.
-    var far = ap.Vec3(0, 1, 3)
+    var far = <vector3 0 1 3>
     testing.assert(not rig.reach("shoulder", "elbow", "wrist", far))
     var along = (rig.position("wrist") - rig.position("shoulder")).normalized()
-    testing.assert(near3(along, ap.Vec3(0, 0, 1), 0.01))
+    testing.assert(near3(along, <vector3 0 0 1>, 0.01))
     # Weighted halfway, it ends between where it was and the target.
     var r2 = arm()
     var start = r2.position("wrist")
-    r2.reach("shoulder", "elbow", "wrist", ap.Vec3(0.5, 0.5, 0.0), null, 0.5)
+    r2.reach("shoulder", "elbow", "wrist", <vector3 0.5 0.5 0.0>, null, 0.5)
     var w = r2.position("wrist")
-    testing.assert((w - start).length() > 0.05 and (w - ap.Vec3(0.5, 0.5, 0)).length() > 0.05)
+    testing.assert((w - start).length() > 0.05 and (w - <vector3 0.5 0.5 0>).length() > 0.05)
 end
 
 function test_look_and_aim
     var rig = ap.Rig()
-    rig.bone("body", "", ap.Vec3(0, 1, 0))
-    rig.bone("neck", "body", ap.Vec3(0, 0.5, 0))
-    rig.bone("head", "neck", ap.Vec3(0, 0.2, 0))
-    var target = ap.Vec3(3, 1.7, 1)
-    rig.look_at(["body", "neck", "head"], target, 1, ap.Vec3(0, 0, 1), 180)
+    rig.bone("body", "", <vector3 0 1 0>)
+    rig.bone("neck", "body", <vector3 0 0.5 0>)
+    rig.bone("head", "neck", <vector3 0 0.2 0>)
+    var target = <vector3 3 1.7 1>
+    rig.look_at(["body", "neck", "head"], target, 1, <vector3 0 0 1>, 180)
     var facing = rig.direction("head")
     var wanted = (target - rig.position("head")).normalized()
     testing.assert(facing.dot(wanted) > 0.999)
     # Limited to 30 degrees in all.
     rig.rest()
-    rig.look_at(["body", "neck", "head"], ap.Vec3(0, 1.7, -5), 1, ap.Vec3(0, 0, 1), 30)
-    var turned = math.acos(math.clamp(rig.direction("head").dot(ap.Vec3(0, 0, 1)), -1.0, 1.0)) * 180 / math.PI
+    rig.look_at(["body", "neck", "head"], <vector3 0 1.7 -5>, 1, <vector3 0 0 1>, 30)
+    var turned = math.acos(math.clamp(rig.direction("head").dot(<vector3 0 0 1>), -1.0, 1.0)) * 180 / math.PI
     testing.assert(near(turned, 30, 0.5))
     rig.rest()
-    rig.aim("neck", ap.Vec3(0, 5, 0), 1, ap.Vec3(0, 0, 1))
+    rig.aim("neck", <vector3 0 5 0>, 1, <vector3 0 0 1>)
     testing.assert(rig.direction("neck").y > 0.999)
 end
 
 function test_chain_reach
     var rig = ap.Rig()
-    rig.bone("a", "", ap.Vec3(0, 0, 0))
-    rig.bone("b", "a", ap.Vec3(0, 0.5, 0))
-    rig.bone("c", "b", ap.Vec3(0, 0.5, 0))
-    rig.find("c").tip = ap.Vec3(0, 0.5, 0)
-    var target = ap.Vec3(0.8, 0.6, 0)
+    rig.bone("a", "", vector3())
+    rig.bone("b", "a", <vector3 0 0.5 0>)
+    rig.bone("c", "b", <vector3 0 0.5 0>)
+    rig.find("c").tip = <vector3 0 0.5 0>
+    var target = <vector3 0.8 0.6 0>
     rig.chain_reach(["a", "b", "c"], target, 20)
     rig.solve()
-    var tip = rig.matrix("c").transform_point(ap.Vec3(0, 0.5, 0))
+    var tip = rig.matrix("c").transform_point(<vector3 0 0.5 0>)
     testing.assert(near3(tip, target, 0.02))
 end
 
 function test_animator_crossfades
     var rig = arm()
     var up = ap.Clip("up", 1, true)
-    up.key("elbow", 0, ap.Vec3(90, 0, 0))
+    up.key("elbow", 0, <vector3 90 0 0>)
     var down = ap.Clip("down", 1, true)
-    down.key("elbow", 0, ap.Vec3(0, 0, 0))
+    down.key("elbow", 0, vector3())
     var anim = ap.Animator(rig)
     anim.add("up", up)
     anim.add("down", down)
     anim.play("up", 0)
     anim.update(0.1)
-    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), ap.Vec3(90, 0, 0), 0.01))
+    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), <vector3 90 0 0>, 0.01))
     anim.play("down", 1)
     anim.update(0.5)
     var mid = ap.euler_of(rig.pose.turns[1]).x
@@ -333,23 +333,23 @@ function test_animator_crossfades
     anim.update(0.001)
     testing.assert(near(ap.euler_of(rig.pose.turns[1]).x, mid, 1))
     anim.update(2)
-    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), ap.Vec3(90, 0, 0), 0.01))
+    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), <vector3 90 0 0>, 0.01))
     testing.expect_error(ValueError, function() => anim.play("sideways"))
 end
 
 function test_animator_blend_space_and_events
     var rig = arm()
     var slow = ap.Clip("slow", 2, true)
-    slow.key("elbow", 0, ap.Vec3(0, 0, 0))
+    slow.key("elbow", 0, vector3())
     slow.event(1, "half")
     var fast = ap.Clip("fast", 1, true)
-    fast.key("elbow", 0, ap.Vec3(60, 0, 0))
+    fast.key("elbow", 0, <vector3 60 0 0>)
     var anim = ap.Animator(rig)
     anim.blend_space("move", "speed", [slow, fast], [1.0, 3.0])
     anim.play("move", 0)
     anim.set("speed", 2)
     anim.update(0.01)
-    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), ap.Vec3(30, 0, 0), 0.01))
+    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), <vector3 30 0 0>, 0.01))
     # At speed 1 it runs at the slow clip's pace, with its events.
     anim.set("speed", 1)
     string[] heard = []
@@ -367,11 +367,11 @@ end
 function test_animator_layers
     var rig = arm()
     var base = ap.Clip("base", 1, true)
-    base.key("shoulder", 0, ap.Vec3(20, 0, 0))
-    base.key("elbow", 0, ap.Vec3(10, 0, 0))
+    base.key("shoulder", 0, <vector3 20 0 0>)
+    base.key("elbow", 0, <vector3 10 0 0>)
     var wave = ap.Clip("wave", 0.5, false)
-    wave.key("elbow", 0, ap.Vec3(80, 0, 0))
-    wave.key("shoulder", 0, ap.Vec3(-50, 0, 0))
+    wave.key("elbow", 0, <vector3 80 0 0>)
+    wave.key("shoulder", 0, <vector3 -50 0 0>)
     var anim = ap.Animator(rig)
     anim.add("base", base)
     anim.layer("forearm", "elbow")
@@ -379,45 +379,45 @@ function test_animator_layers
     anim.play_layer("forearm", wave, 0)
     anim.update(0.1)
     # The layer moves only the bones from the elbow down.
-    testing.assert(near3(ap.euler_of(rig.pose.turns[0]), ap.Vec3(20, 0, 0), 0.01))
-    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), ap.Vec3(80, 0, 0), 0.01))
+    testing.assert(near3(ap.euler_of(rig.pose.turns[0]), <vector3 20 0 0>, 0.01))
+    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), <vector3 80 0 0>, 0.01))
     testing.assert(anim.layer_playing("forearm"))
     # A clip that does not loop ends, and the layer fades out.
     for i in 0..<60 do
         anim.update(1.0 / 60)
     end
     testing.assert(not anim.layer_playing("forearm"))
-    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), ap.Vec3(10, 0, 0), 0.5))
+    testing.assert(near3(ap.euler_of(rig.pose.turns[1]), <vector3 10 0 0>, 0.5))
 end
 
 function test_dangling_chain_falls_and_follows
     var rig = ap.Rig()
-    rig.bone("root", "", ap.Vec3(0, 2, 0))
-    rig.bone("one", "root", ap.Vec3(0, 0, 0), ap.Vec3(-90, 0, 0))  # sticking straight out (+z)
-    rig.bone("two", "one", ap.Vec3(0, -0.3, 0))
-    rig.find("two").tip = ap.Vec3(0, -0.3, 0)
+    rig.bone("root", "", <vector3 0 2 0>)
+    rig.bone("one", "root", vector3(), <vector3 -90 0 0>)  # sticking straight out (+z)
+    rig.bone("two", "one", <vector3 0 -0.3 0>)
+    rig.find("two").tip = <vector3 0 -0.3 0>
     rig.dangle(["one", "two"], 0, 0.1, 9.8)
     for i in 0..<300 do
         rig.simulate(1.0 / 60)
     end
-    var tip = rig.matrix("two").transform_point(ap.Vec3(0, -0.3, 0))
+    var tip = rig.matrix("two").transform_point(<vector3 0 -0.3 0>)
     testing.assert(tip.y < 1.45)                                     # it has fallen to hang down
-    testing.assert(near((tip - ap.Vec3(0, 2, 0)).length(), 0.6, 0.02))   # at its full length
+    testing.assert(near((tip - <vector3 0 2 0>).length(), 0.6, 0.02))   # at its full length
     # A stiff chain keeps its shape.
     var stiff = ap.Rig()
-    stiff.bone("root", "", ap.Vec3(0, 2, 0))
-    stiff.bone("one", "root", ap.Vec3(0, 0, 0), ap.Vec3(-90, 0, 0))
-    stiff.find("one").tip = ap.Vec3(0, -0.5, 0)
+    stiff.bone("root", "", <vector3 0 2 0>)
+    stiff.bone("one", "root", vector3(), <vector3 -90 0 0>)
+    stiff.find("one").tip = <vector3 0 -0.5 0>
     stiff.dangle(["one"], 2, 0.2, 9.8)
     for i in 0..<300 do
         stiff.simulate(1.0 / 60)
     end
-    testing.assert(stiff.matrix("one").transform_point(ap.Vec3(0, -0.5, 0)).y > 1.8)
+    testing.assert(stiff.matrix("one").transform_point(<vector3 0 -0.5 0>).y > 1.8)
 end
 
 function test_cloth_hangs_and_drapes
     var cloth = ap.Cloth(8, 8, 1, 1)
-    cloth.place(ap.transform(ap.Vec3(0, 3, 0), ap.Vec3(90, 0, 0)))    # lying flat, level
+    cloth.place(ap.transform(<vector3 0 3 0>, <vector3 90 0 0>))    # lying flat, level
     cloth.pin(0, 0, cloth.point(0, 0))
     cloth.pin(7, 0, cloth.point(7, 0))
     var start = cloth.point(4, 7)
@@ -425,14 +425,14 @@ function test_cloth_hangs_and_drapes
         cloth.update(1.0 / 60)
     end
     testing.assert(cloth.point(4, 7).y < start.y - 0.3)             # it fell from the pins
-    testing.assert(near3(cloth.point(0, 0), ap.Vec3(-0.5, 3, 0), 0.001))   # the pins held
+    testing.assert(near3(cloth.point(0, 0), <vector3 -0.5 3 0>, 0.001))   # the pins held
     # A sphere it falls onto holds it up, and a floor stops it.
     var sheet = ap.Cloth(10, 10, 2, 2)
-    sheet.place(ap.transform(ap.Vec3(0, 2, 1), ap.Vec3(90, 0, 0)))    # level, over the sphere
+    sheet.place(ap.transform(<vector3 0 2 1>, <vector3 90 0 0>))    # level, over the sphere
     sheet.floor(0)
     for i in 0..<60 do
         sheet.clear_colliders()
-        sheet.sphere(ap.Vec3(0, 1, 0), 0.6)
+        sheet.sphere(<vector3 0 1 0>, 0.6)
         sheet.update(1.0 / 60)
     end
     testing.assert(sheet.point(5, 5).y > 1.45 or sheet.point(4, 4).y > 1.45)
@@ -445,7 +445,7 @@ function test_cloth_hangs_and_drapes
     end
     # It draws.
     ap.frame()
-    ap.begin_3d(ap.Camera3D(ap.Vec3(0, 2, 5), ap.Vec3(0, 1, 0)))
+    ap.begin_3d(ap.Camera3D(<vector3 0 2 5>, <vector3 0 1 0>))
     sheet.draw(ap.Material(ap.RED, 0, 0.8))
     ap.end_3d()
     sheet.free()
@@ -489,7 +489,7 @@ function test_rig_from_a_model
         var t = model.length(clips[0]) * 0.4
         clip.sample(rig, t)
         rig.drive(model)
-        ap.Vec3[] driven = []
+        vector3[] driven = []
         for name in model.nodes() do
             driven.push(model.node_position(name))
         end

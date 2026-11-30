@@ -24,7 +24,7 @@ function setup
     ap.shadows(false)
     ap.lighting(true)
     ap.ambient(ap.Color(90, 90, 90))
-    ap.sun(ap.Vec3(-0.4, -1, -0.6), ap.Color(204, 204, 204))
+    ap.sun(<vector3 -0.4 -1 -0.6>, ap.Color(204, 204, 204))
     ap.clear(ap.BLACK)
 end
 private function channel(int packed, int index) returns int
@@ -38,8 +38,8 @@ end
 private function brightness(int packed) returns int
     return channel(packed, 0) + channel(packed, 1) + channel(packed, 2)
 end
-private function looking(ap.Vec3 direction) returns ap.Camera3D
-    return ap.Camera3D(ap.Vec3(0, 1, 0), ap.Vec3(0, 1, 0) + direction)
+private function looking(vector3 direction) returns ap.Camera3D
+    return ap.Camera3D(<vector3 0 1 0>, <vector3 0 1 0> + direction)
 end
 
 function test_sky_behind_everything
@@ -47,18 +47,18 @@ function test_sky_behind_everything
     sky.clouds = 0
     sky.time(12)
     ap.use_sky(sky)
-    ap.begin_3d(looking(ap.Vec3(0.3, 1, 0.1)))
+    ap.begin_3d(looking(<vector3 0.3 1 0.1>))
     ap.end_3d()
     var up = ap.read_pixel(100, 60)
     testing.assert(channel(up, 2) > channel(up, 0) + 20)           # blue overhead
-    ap.begin_3d(looking(ap.Vec3(0.2, -1, 0)))
+    ap.begin_3d(looking(<vector3 0.2 -1 0>))
     ap.end_3d()
     var down = ap.read_pixel(100, 60)
     testing.assert(brightness(down) < brightness(up))                # the darker ground below
     # Things drawn in 3D cover it.
-    ap.begin_3d(looking(ap.Vec3(0.3, 1, 0.1)))
+    ap.begin_3d(looking(<vector3 0.3 1 0.1>))
     ap.lighting(false)
-    ap.draw(ap.cube(4, 4, 4), ap.Vec3(1.2, 5, 0.4), ap.RED)
+    ap.draw(ap.cube(4, 4, 4), <vector3 1.2 5 0.4>, ap.RED)
     ap.end_3d()
     testing.assert(near_color(ap.read_pixel(100, 60), ap.RED))
 end
@@ -91,9 +91,9 @@ function test_effects_keep_colors_with_no_curve
     fx.smooth_edges = false
     ap.use_effects(fx)
     ap.clear(ap.Color(128, 64, 32))
-    ap.begin_3d(looking(ap.Vec3(0, 0, -1)))
+    ap.begin_3d(looking(<vector3 0 0 -1>))
     ap.lighting(false)
-    ap.draw(ap.cube(0.5, 0.5, 0.5), ap.Vec3(0, 1, -3), ap.Color(40, 200, 90))
+    ap.draw(ap.cube(0.5, 0.5, 0.5), <vector3 0 1 -3>, ap.Color(40, 200, 90))
     ap.end_3d()
     testing.assert(near_color(ap.read_pixel(100, 60), ap.Color(40, 200, 90), 3))
     testing.assert(near_color(ap.read_pixel(10, 10), ap.Color(128, 64, 32), 3))
@@ -107,8 +107,8 @@ function test_bloom_spreads_bright_light
     ap.use_effects(fx)
     var scene = function()
         ap.clear(ap.BLACK)
-        ap.begin_3d(looking(ap.Vec3(0, 0, -1)))
-        ap.draw_material(ap.cube(0.3, 0.3, 0.3), glow, ap.Vec3(0, 1, -3))
+        ap.begin_3d(looking(<vector3 0 0 -1>))
+        ap.draw_material(ap.cube(0.3, 0.3, 0.3), glow, <vector3 0 1 -3>)
         ap.end_3d()
     end
     scene()
@@ -130,9 +130,9 @@ function test_every_preset_draws
     var stone = ap.Material(ap.GRAY, 0, 0.8)
     for name in ["realistic", "vibrant", "cinematic", "dreamy", "noir", "retro"] do
         ap.use_effects(ap.Effects.preset(name))
-        ap.scene_3d(ap.orbit(ap.Vec3(0, 0.5, 0), 30, 20, 6), function()
-            ap.draw_material(ground, stone, ap.Vec3(0, 0, 0))
-            ap.draw_material(ap.cube(), stone, ap.Vec3(0, 0.5, 0))
+        ap.scene_3d(ap.orbit(<vector3 0 0.5 0>, 30, 20, 6), function()
+            ap.draw_material(ground, stone, vector3())
+            ap.draw_material(ap.cube(), stone, <vector3 0 0.5 0>)
         end, 8)
         var p = ap.read_pixel(100, 60)
         testing.assert(brightness(p) > 0)
@@ -147,22 +147,22 @@ function test_effects_stop_when_removed
     ap.no_effects()
     testing.assert(ap.effects() == null)
     ap.clear(ap.Color(10, 200, 30))
-    ap.begin_3d(looking(ap.Vec3(0, 0, -1)))
+    ap.begin_3d(looking(<vector3 0 0 -1>))
     ap.end_3d()
     testing.assert(near_color(ap.read_pixel(100, 60), ap.Color(10, 200, 30)))
 end
 
 function test_sun_strength
     var lit = ap.Material(ap.Color(120, 120, 120), 0, 0.9)
-    ap.sun(ap.Vec3(0, 0, -1), ap.WHITE, 0.4)
+    ap.sun(<vector3 0 0 -1>, ap.WHITE, 0.4)
     ap.ambient(ap.BLACK)
-    ap.begin_3d(looking(ap.Vec3(0, 0, -1)))
-    ap.draw_material(ap.cube(2, 2, 0.2), lit, ap.Vec3(0, 1, -3))
+    ap.begin_3d(looking(<vector3 0 0 -1>))
+    ap.draw_material(ap.cube(2, 2, 0.2), lit, <vector3 0 1 -3>)
     ap.end_3d()
     var dim = brightness(ap.read_pixel(100, 60))
-    ap.sun(ap.Vec3(0, 0, -1), ap.WHITE, 1.5)
-    ap.begin_3d(looking(ap.Vec3(0, 0, -1)))
-    ap.draw_material(ap.cube(2, 2, 0.2), lit, ap.Vec3(0, 1, -3))
+    ap.sun(<vector3 0 0 -1>, ap.WHITE, 1.5)
+    ap.begin_3d(looking(<vector3 0 0 -1>))
+    ap.draw_material(ap.cube(2, 2, 0.2), lit, <vector3 0 1 -3>)
     ap.end_3d()
     testing.assert(brightness(ap.read_pixel(100, 60)) > dim + 60)
 end
@@ -174,8 +174,8 @@ function test_water_reflects_the_sky
     ap.use_sky(sky)
     var sea = ap.Material(ap.Color(10, 20, 30), 0, 0.05)
     sea.water(true, 0.5, 2, 1)
-    ap.begin_3d(ap.Camera3D(ap.Vec3(0, 1, 0), ap.Vec3(0, 0.5, -6)))
-    ap.draw_material(ap.plane(100, 100), sea, ap.Vec3(0, 0, 0))
+    ap.begin_3d(ap.Camera3D(<vector3 0 1 0>, <vector3 0 0.5 -6>))
+    ap.draw_material(ap.plane(100, 100), sea, vector3())
     ap.end_3d()
     # Dark water shows the bright sky, more at a glancing angle (toward the horizon).
     var far = ap.read_pixel(100, 62)
@@ -196,8 +196,8 @@ function test_swaying_moves_with_time
         ap.frame()
         ap.draw_to(stage otherwise ap.Canvas(200, 120))
         ap.clear(ap.BLACK)
-        ap.begin_3d(ap.Camera3D(ap.Vec3(0, 1, 4), ap.Vec3(0, 1, 0)))
-        ap.draw_material(ap.cube(0.1, 2, 0.1), reed, ap.Vec3(0, 1, 0))
+        ap.begin_3d(ap.Camera3D(<vector3 0 1 4>, <vector3 0 1 0>))
+        ap.draw_material(ap.cube(0.1, 2, 0.1), reed, <vector3 0 1 0>)
         ap.end_3d()
         # Where the top of the reed is across the row.
         double found = -1
@@ -221,8 +221,8 @@ function test_limbs_and_capsules
     var pill = ap.capsule(0.25, 1)
     testing.assert(math.abs(pill.radius() - 0.5) < 0.01)
     ap.lighting(false)
-    ap.begin_3d(looking(ap.Vec3(0, 0, -1)))
-    ap.draw_at(pill, ap.transform(ap.Vec3(0, 1, -3)), null, ap.GREEN)
+    ap.begin_3d(looking(<vector3 0 0 -1>))
+    ap.draw_at(pill, ap.transform(<vector3 0 1 -3>), null, ap.GREEN)
     ap.end_3d()
     testing.assert(near_color(ap.read_pixel(100, 60), ap.GREEN))
 end

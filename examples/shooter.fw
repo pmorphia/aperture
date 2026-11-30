@@ -11,14 +11,14 @@ import math
 const double ARENA = 900
 
 struct Bullet
-    ap.Vec2 position
-    ap.Vec2 velocity
+    vector2 position
+    vector2 velocity
     double life = 1.2
 end
 
 struct Drone
-    ap.Vec2 position
-    ap.Vec2 velocity
+    vector2 position
+    vector2 velocity
     double health = 2
     double radius = 11
     double hurt = 0      # seconds left of the white flash after a hit
@@ -44,9 +44,9 @@ trail.speed = 30
 trail.life = 0.3
 trail.size = 4
 
-var player = ap.Vec2(0, 0)
-var velocity = ap.Vec2(0, 0)
-var aim = ap.Vec2(1, 0)
+var player = vector2()
+var velocity = vector2()
+var aim = <vector2 1 0>
 Bullet[] bullets = []
 Drone[] drones = []
 var cooldown = 0.0
@@ -60,8 +60,8 @@ var alive = false
 var started = false
 
 function start()
-    player = ap.Vec2(0, 0)
-    velocity = ap.Vec2(0, 0)
+    player = vector2()
+    velocity = vector2()
     bullets = []
     drones = []
     health = 5
@@ -79,14 +79,14 @@ function spawn_wave()
     for i in 0..<4 + wave * 3 do
         var from = player + ap.random_direction() * ap.random(420, 640)
         var kind = 1 if ap.chance(math.min(0.1 * double(wave), 0.5)) else 0
-        drones.push(Drone(from, ap.Vec2(0, 0), 2 if kind == 0 else 1, 11 if kind == 0 else 8, 0, kind))
+        drones.push(Drone(from, vector2(), 2 if kind == 0 else 1, 11 if kind == 0 else 8, 0, kind))
     end
 end
 
 function update(double dt, ap.Camera2D camera)
-    velocity = velocity.lerp(ap.steer() * 300, math.min(dt * 10, 1.0))
+    velocity .= lerp(ap.steer() * 300, math.min(dt * 10, 1.0))
     player = player + velocity * dt
-    player = ap.Vec2(math.clamp(player.x, -ARENA, ARENA), math.clamp(player.y, -ARENA, ARENA))
+    player = vector2(math.clamp(player.x, -ARENA, ARENA), math.clamp(player.y, -ARENA, ARENA))
     if velocity.length() > 60 and ap.chance(dt * 40) do
         trail.burst(player - velocity.normalized() * 10, 1)
     end
@@ -212,7 +212,7 @@ function draw(ap.Camera2D camera)
             ap.rect(-r, -r, r * 2, r * 2, color)
             ap.rect(-r * 0.4, -r * 0.4, r * 0.8, r * 0.8, ap.Color(10, 12, 26))
         else do
-            ap.triangle(ap.Vec2(0, -r * 1.3), ap.Vec2(r * 1.1, r), ap.Vec2(-r * 1.1, r), color)
+            ap.triangle(vector2(0, -r * 1.3), vector2(r * 1.1, r), vector2(-r * 1.1, r), color)
         end
         ap.pop()
     end
@@ -222,8 +222,8 @@ function draw(ap.Camera2D camera)
         ap.push()
         ap.translate(player.x, player.y)
         ap.rotate(aim.angle())
-        ap.triangle(ap.Vec2(16, 0), ap.Vec2(-10, -10), ap.Vec2(-10, 10), ap.CYAN)
-        ap.triangle(ap.Vec2(6, 0), ap.Vec2(-6, -5), ap.Vec2(-6, 5), ap.WHITE)
+        ap.triangle(<vector2 16 0>, <vector2 -10 -10>, <vector2 -10 10>, ap.CYAN)
+        ap.triangle(<vector2 6 0>, <vector2 -6 -5>, <vector2 -6 5>, ap.WHITE)
         ap.pop()
     end
     ap.end_camera()
@@ -248,10 +248,10 @@ function draw(ap.Camera2D camera)
     end
 end
 
-var eye = ap.Vec2(0, 0)
+var eye = vector2()
 while ap.frame() do
     var dt = ap.delta()
-    eye = eye.lerp(player + aim * 60, math.min(dt * 5, 1.0))
+    eye .= lerp(player + aim * 60, math.min(dt * 5, 1.0))
     var camera = ap.camera_at(eye + ap.random_direction() * (shake * 22))
     if alive do
         update(dt, camera)

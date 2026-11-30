@@ -10,29 +10,29 @@ ap.capture_mouse(true)
 var level = ap.World()
 var stone = ap.cube()
 # Everything solid is drawn from this list and added to the world the same way.
-ap.Vec3[] lows = []
-ap.Vec3[] highs = []
-function block(ap.Vec3 low, ap.Vec3 high)
+vector3[] lows = []
+vector3[] highs = []
+function block(vector3 low, vector3 high)
     lows.push(low)
     highs.push(high)
     level.add_box(low, high)
 end
-block(ap.Vec3(-12, -1, -12), ap.Vec3(12, 0, 12))           # floor
-block(ap.Vec3(-12, 0, -12.5), ap.Vec3(12, 5, -12))         # walls
-block(ap.Vec3(-12, 0, 12), ap.Vec3(12, 5, 12.5))
-block(ap.Vec3(-12.5, 0, -12), ap.Vec3(-12, 5, 12))
-block(ap.Vec3(12, 0, -12), ap.Vec3(12.5, 5, 12))
-block(ap.Vec3(-1, 0, -1), ap.Vec3(1, 5, 1))                # pillar
+block(<vector3 -12 -1 -12>, <vector3 12 0 12>)           # floor
+block(<vector3 -12 0 -12.5>, <vector3 12 5 -12>)         # walls
+block(<vector3 -12 0 12>, <vector3 12 5 12.5>)
+block(<vector3 -12.5 0 -12>, <vector3 -12 5 12>)
+block(<vector3 12 0 -12>, <vector3 12.5 5 12>)
+block(<vector3 -1 0 -1>, <vector3 1 5 1>)                # pillar
 for i in 0..<8 do                                          # stairs up to a landing
-    block(ap.Vec3(4 + double(i) * 0.5, 0, -10), ap.Vec3(12, 0.2 * double(i + 1), -7))
+    block(vector3(4 + double(i) * 0.5, 0, -10), vector3(12, 0.2 * double(i + 1), -7))
 end
 # A walkable ramp (25 degrees) and a slope too steep to walk up (65), as triangles.
-function ramp(double x, double degrees, double z1, double z2) returns ap.Vec3[]
+function ramp(double x, double degrees, double z1, double z2) returns vector3[]
     var rise = math.tan(degrees * math.PI / 180) * 4
-    return [ap.Vec3(x, 0, z1), ap.Vec3(x - 4, rise, z2), ap.Vec3(x - 4, rise, z1),
-        ap.Vec3(x, 0, z1), ap.Vec3(x, 0, z2), ap.Vec3(x - 4, rise, z2)]
+    return [vector3(x, 0, z1), vector3(x - 4, rise, z2), vector3(x - 4, rise, z1),
+        vector3(x, 0, z1), vector3(x, 0, z2), vector3(x - 4, rise, z2)]
 end
-ap.Vec3[] ramps = []
+vector3[] ramps = []
 for p in ramp(-4, 25, 4, 7) do
     ramps.push(p)
 end
@@ -46,24 +46,24 @@ for i in 0..<ramps.length // 3 do
     var b = ramps[i * 3 + 1]
     var c = ramps[i * 3 + 2]
     var n = (b - a).cross(c - a).normalized()
-    ramp_mesh.triangle(ramp_mesh.vertex(a, n, ap.Vec2(0, 0)), ramp_mesh.vertex(b, n, ap.Vec2(1, 1)),
-        ramp_mesh.vertex(c, n, ap.Vec2(1, 0)))
+    ramp_mesh.triangle(ramp_mesh.vertex(a, n, vector2()), ramp_mesh.vertex(b, n, <vector2 1 1>),
+        ramp_mesh.vertex(c, n, <vector2 1 0>))
 end
 var ramp_shape = ramp_mesh.build()
 
-var player = ap.Body(ap.Vec3(0, 0, 6))
+var player = ap.Body(<vector3 0 0 6>)
 var yaw = 0.0
 var pitch = 0.0
 var eye_height = 1.6
 
 # The sound: a low pulse looping somewhere in the room.
 var hum = ap.tone(ap.WAVE_TRIANGLE, 110, 0.6, 90, 0.6)
-var source = ap.Vec3(8, 1.5, 8)
+var source = <vector3 8 1.5 8>
 var voice = hum.loop_at(source, 1, 1, 2, 40)
 var marker = ap.sphere(0.15)
 
 ap.ambient(ap.Color(30, 30, 40))
-ap.light(0, ap.Vec3(0, 4, 0), ap.Color(255, 200, 150), 18)
+ap.light(0, <vector3 0 4 0>, ap.Color(255, 200, 150), 18)
 ap.fog(ap.Color(8, 8, 12), 6, 24)
 
 while ap.frame() do
@@ -71,7 +71,7 @@ while ap.frame() do
         ap.quit()
     end
     if ap.key_pressed(ap.KEY_ENTER) do
-        source = ap.Vec3(ap.random(-10, 10), 1.5, ap.random(-10, 10))
+        source = vector3(ap.random(-10, 10), 1.5, ap.random(-10, 10))
         ap.move_voice(voice, source)
     end
     yaw = yaw + ap.mouse_delta().x * 0.15
@@ -91,17 +91,17 @@ while ap.frame() do
         end
         var steer = ap.steer()
         var y = yaw * math.PI / 180
-        var forward = ap.Vec3(math.sin(y), 0, -math.cos(y))
-        var right = ap.Vec3(math.cos(y), 0, math.sin(y))
+        var forward = vector3(math.sin(y), 0, -math.cos(y))
+        var right = vector3(math.cos(y), 0, math.sin(y))
         var wish = forward * -steer.y + right * steer.x
-        player.velocity = ap.Vec3(wish.x * 5, player.velocity.y, wish.z * 5)
+        player.velocity = vector3(wish.x * 5, player.velocity.y, wish.z * 5)
         if player.grounded and (ap.key_pressed(ap.KEY_SPACE) or ap.pad_pressed(ap.PAD_SOUTH)) do
-            player.velocity = ap.Vec3(player.velocity.x, 6, player.velocity.z)
+            player.velocity = vector3(player.velocity.x, 6, player.velocity.z)
         end
         player.update(level)
     end
 
-    var eye = player.position + ap.Vec3(0, eye_height, 0)
+    var eye = player.position + vector3(0, eye_height, 0)
     var camera = ap.look(eye, yaw, pitch)
     ap.listen_from(camera)
     var facing = ap.in_cone(eye, camera.forward(), source, 75)
@@ -111,9 +111,9 @@ while ap.frame() do
     for i in 0..<lows.length do
         var low = lows[i]
         var high = highs[i]
-        ap.draw(stone, (low + high) * 0.5, ap.Color(120, 115, 110), ap.Vec3(0, 0, 0), high - low)
+        ap.draw(stone, (low + high) * 0.5, ap.Color(120, 115, 110), vector3(), high - low)
     end
-    ap.draw(ramp_shape, ap.Vec3(0, 0, 0), ap.Color(110, 100, 90))
+    ap.draw(ramp_shape, vector3(), ap.Color(110, 100, 90))
     ap.draw(marker, source, ap.ORANGE if facing else ap.Color(90, 40, 20))
     level.draw_debug(ap.GREEN)
     ap.end_3d()

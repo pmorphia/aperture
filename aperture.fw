@@ -21,8 +21,10 @@ import toml
 
 # --- Values ----------------------------------------------------------------------------------
 
-# Vec2, Vec3, Vec4, Mat4, and Quat are the built-in vecmath types, available as ap.Vec2 and so
-# on: values made here and in any other library that uses vecmath are interchangeable.
+# Points and directions are Flywheel's built-in vector2, vector3, and vector4 (`<vector3 0 1 0>`),
+# so any program or library shares them without an import. In 2D, y points down: `v.up()` adds
+# 1 to y, which is down the screen. Mat4 and Quat come from vecmath, available as ap.Mat4 and
+# ap.Quat.
 public import vecmath.*
 
 # A color: red, green, blue, and alpha (opacity), each 0 to 255.
@@ -157,16 +159,16 @@ struct Rect
     function bottom() returns double
         return this.y + this.h
     end
-    function center() returns Vec2
-        return Vec2(this.x + this.w / 2, this.y + this.h / 2)
+    function center() returns vector2
+        return vector2(this.x + this.w / 2, this.y + this.h / 2)
     end
-    function position() returns Vec2
-        return Vec2(this.x, this.y)
+    function position() returns vector2
+        return vector2(this.x, this.y)
     end
-    function size() returns Vec2
-        return Vec2(this.w, this.h)
+    function size() returns vector2
+        return vector2(this.w, this.h)
     end
-    function contains(Vec2 point) returns bool
+    function contains(vector2 point) returns bool
         return point.x >= this.x and point.x < this.x + this.w and point.y >= this.y and
             point.y < this.y + this.h
     end
@@ -185,7 +187,7 @@ struct Rect
         end
         return Rect(left, top, right - left, bottom - top)
     end
-    function moved(Vec2 by) returns Rect
+    function moved(vector2 by) returns Rect
         return Rect(this.x + by.x, this.y + by.y, this.w, this.h)
     end
     # Larger by `amount` on every side (smaller when negative).
@@ -193,7 +195,7 @@ struct Rect
         return Rect(this.x - amount, this.y - amount, this.w + amount * 2, this.h + amount * 2)
     end
     # A rectangle of a size around a center point.
-    static function centered(Vec2 center, double w, double h) returns Rect
+    static function centered(vector2 center, double w, double h) returns Rect
         return Rect(center.x - w / 2, center.y - h / 2, w, h)
     end
 end
@@ -381,13 +383,13 @@ private function shake_fade() returns double
 end
 # The camera offset of the shake right now, in pixels (zero when not shaking). The pattern is
 # a function of the tick count, so a replay shakes the same way.
-function shake_offset() returns Vec2
+function shake_offset() returns vector2
     if not shake_on or shake_left <= 0 do
-        return Vec2(0, 0)
+        return vector2()
     end
     var amount = shake_strength * shake_fade()
     var t = double(tick_number + nat.ap_frame_count())
-    return Vec2(math.sin(t * 2.31) * math.cos(t * 0.77), math.cos(t * 1.93) * math.sin(t * 1.17)) * amount
+    return vector2(math.sin(t * 2.31) * math.cos(t * 0.77), math.cos(t * 1.93) * math.sin(t * 1.17)) * amount
 end
 # Turns shaking off (for players who ask for less motion) or back on.
 function shaking(bool on)
@@ -433,14 +435,14 @@ end
 function height() returns double
     return double(nat.ap_height())
 end
-function size() returns Vec2
-    return Vec2(double(nat.ap_width()), double(nat.ap_height()))
+function size() returns vector2
+    return vector2(nat.ap_width(), nat.ap_height())
 end
-function center() returns Vec2
-    return Vec2(double(nat.ap_width()) / 2, double(nat.ap_height()) / 2)
+function center() returns vector2
+    return vector2(double(nat.ap_width()) / 2, double(nat.ap_height()) / 2)
 end
-function window_size() returns Vec2
-    return Vec2(double(nat.ap_window_width()), double(nat.ap_window_height()))
+function window_size() returns vector2
+    return vector2(nat.ap_window_width(), nat.ap_window_height())
 end
 # Draw in a fixed coordinate space scaled to fit the window, with bars at the sides when the
 # shapes differ. virtual_size(0, 0) turns it off.
@@ -596,7 +598,7 @@ class FrameBox
         return frame >= this.from and frame <= this.to
     end
     # The box in the world for a character at `origin` facing `facing` (1 right, -1 left).
-    function placed(Vec2 origin, int facing = 1) returns Rect
+    function placed(vector2 origin, int facing = 1) returns Rect
         var x = origin.x + this.area.x
         if facing < 0 do
             x = origin.x - this.area.x - this.area.w
@@ -710,7 +712,7 @@ class Move
     end
     # Draws the boxes active on a frame when debug drawing is on (see debug): hitboxes red,
     # hurtboxes blue, others green.
-    function draw_debug(int frame, Vec2 origin, int facing = 1)
+    function draw_debug(int frame, vector2 origin, int facing = 1)
         if not debug_on do
             return
         end
@@ -946,13 +948,13 @@ function debug_rect(Rect area, Color color = GREEN)
         outline(area, 1, color)
     end
 end
-function debug_point(Vec2 at, Color color = YELLOW)
+function debug_point(vector2 at, Color color = YELLOW)
     if debug_on do
         line(at.x - 4, at.y, at.x + 4, at.y, 1, color)
         line(at.x, at.y - 4, at.x, at.y + 4, 1, color)
     end
 end
-function debug_line_3d(Vec3 from, Vec3 to, Color color = YELLOW)
+function debug_line_3d(vector3 from, vector3 to, Color color = YELLOW)
     if debug_on do
         line_3d(from, to, color)
     end
@@ -1327,16 +1329,16 @@ end
 function typed() returns string
     return nat.ap_text_input()
 end
-function mouse() returns Vec2
-    return Vec2(nat.ap_mouse_x(), nat.ap_mouse_y())
+function mouse() returns vector2
+    return vector2(nat.ap_mouse_x(), nat.ap_mouse_y())
 end
 # How far the mouse moved this frame.
-function mouse_delta() returns Vec2
-    return Vec2(nat.ap_mouse_dx(), nat.ap_mouse_dy())
+function mouse_delta() returns vector2
+    return vector2(nat.ap_mouse_dx(), nat.ap_mouse_dy())
 end
 # Wheel movement this frame; y is positive scrolling up.
-function wheel() returns Vec2
-    return Vec2(nat.ap_wheel_x(), nat.ap_wheel_y())
+function wheel() returns vector2
+    return vector2(nat.ap_wheel_x(), nat.ap_wheel_y())
 end
 function mouse_down(int button = 1) returns bool
     return nat.ap_mouse_down(button)
@@ -1357,11 +1359,11 @@ end
 function pad_axis(int axis, int pad = 0) returns double
     return nat.ap_gamepad_axis(pad, axis)
 end
-function pad_stick(bool right = false, int pad = 0) returns Vec2
+function pad_stick(bool right = false, int pad = 0) returns vector2
     if right do
-        return Vec2(nat.ap_gamepad_axis(pad, 2), nat.ap_gamepad_axis(pad, 3))
+        return vector2(nat.ap_gamepad_axis(pad, 2), nat.ap_gamepad_axis(pad, 3))
     end
-    return Vec2(nat.ap_gamepad_axis(pad, 0), nat.ap_gamepad_axis(pad, 1))
+    return vector2(nat.ap_gamepad_axis(pad, 0), nat.ap_gamepad_axis(pad, 1))
 end
 function pad_down(int button, int pad = 0) returns bool
     return nat.ap_gamepad_down(pad, button)
@@ -1375,7 +1377,7 @@ function pad_rumble(double low, double high, double seconds, int pad = 0)
 end
 # The direction the player is steering: arrow keys, WASD, the d-pad, or the left stick, as a
 # vector no longer than 1 (y is down, as on screen).
-function steer(int pad = 0) returns Vec2
+function steer(int pad = 0) returns vector2
     var x = 0.0
     var y = 0.0
     if nat.ap_key_down(KEY_LEFT) or nat.ap_key_down(KEY_A) or nat.ap_gamepad_down(pad, PAD_LEFT) do
@@ -1391,7 +1393,7 @@ end
 if nat.ap_key_down(KEY_DOWN) or nat.ap_key_down(KEY_S) or nat.ap_gamepad_down(pad, PAD_DOWN) do
     y += 1
 end
-var direction = Vec2(x + nat.ap_gamepad_axis(pad, 0), y + nat.ap_gamepad_axis(pad, 1))
+var direction = vector2(x + nat.ap_gamepad_axis(pad, 0), y + nat.ap_gamepad_axis(pad, 1))
 return direction.limited(1)
 end
 # Sends a key press or release as if typed, for tests and replays; the next frame sees it.
@@ -1399,7 +1401,7 @@ function send_key(int key, bool down)
     nat.ap_inject_key(key, down)
 end
 # Moves the mouse (in window coordinates) and optionally presses or releases a button.
-function send_mouse(Vec2 position, int button = 0, bool down = true)
+function send_mouse(vector2 position, int button = 0, bool down = true)
     nat.ap_inject_mouse(position.x, position.y, button, down)
 end
 
@@ -1443,7 +1445,7 @@ function line(double x1, double y1, double x2, double y2, double thickness = 1,
         Color color = WHITE)
     nat.ap_line(x1, y1, x2, y2, thickness, color.r, color.g, color.b, color.a)
 end
-function segment(Vec2 from, Vec2 to, double thickness = 1, Color color = WHITE)
+function segment(vector2 from, vector2 to, double thickness = 1, Color color = WHITE)
     nat.ap_line(from.x, from.y, to.x, to.y, thickness, color.r, color.g, color.b, color.a)
 end
 function circle(double x, double y, double radius, Color color = WHITE)
@@ -1465,11 +1467,11 @@ function arc(double x, double y, double radius, double from, double to, double t
         Color color = WHITE)
     nat.ap_ring(x, y, radius, radius, from, to, thickness, color.r, color.g, color.b, color.a)
 end
-function triangle(Vec2 a, Vec2 b, Vec2 c, Color color = WHITE)
+function triangle(vector2 a, vector2 b, vector2 c, Color color = WHITE)
     nat.ap_triangle(a.x, a.y, b.x, b.y, c.x, c.y, color.r, color.g, color.b, color.a)
 end
 # A filled convex polygon.
-function polygon(Vec2[] points, Color color = WHITE)
+function polygon(vector2[] points, Color color = WHITE)
     nat.ap_polygon_begin()
     for point in points do
         nat.ap_polygon_point(point.x, point.y)
@@ -1477,7 +1479,7 @@ function polygon(Vec2[] points, Color color = WHITE)
     nat.ap_polygon_fill(color.r, color.g, color.b, color.a)
 end
 # Connected lines through points; `closed` joins the last to the first.
-function path(Vec2[] points, double thickness = 1, Color color = WHITE, bool closed = false)
+function path(vector2[] points, double thickness = 1, Color color = WHITE, bool closed = false)
     nat.ap_polygon_begin()
     for point in points do
         nat.ap_polygon_point(point.x, point.y)
@@ -1516,13 +1518,13 @@ end
 
 # A view of a 2D world: `target` is the world point shown at `offset` on screen.
 struct Camera2D
-    Vec2 target
-    Vec2 offset
+    vector2 target
+    vector2 offset
     double rotation = 0
     double zoom = 1
 end
 # A camera that keeps a world point in the middle of the drawing area.
-function camera_at(Vec2 target, double zoom = 1) returns Camera2D
+function camera_at(vector2 target, double zoom = 1) returns Camera2D
     return Camera2D(target, center(), 0, zoom)
 end
 # Draw through a camera until end_camera().
@@ -1535,12 +1537,12 @@ function end_camera()
     nat.ap_pop()
 end
 # The world point under a screen position, for a camera.
-function to_world(Camera2D camera, Vec2 screen) returns Vec2
+function to_world(Camera2D camera, vector2 screen) returns vector2
     var local = (screen - camera.offset).rotated(-camera.rotation) / camera.zoom
     return local + camera.target
 end
 # Where a world point appears on screen, for a camera.
-function to_screen(Camera2D camera, Vec2 world) returns Vec2
+function to_screen(Camera2D camera, vector2 world) returns vector2
     return ((world - camera.target) * camera.zoom).rotated(camera.rotation) + camera.offset
 end
 
@@ -1568,8 +1570,8 @@ class Texture
         end
         this.session = 0
     end
-    function size() returns Vec2
-        return Vec2(double(this.width), double(this.height))
+    function size() returns vector2
+        return vector2(this.width, this.height)
     end
     # Whether scaling blends neighboring pixels (smooth) or keeps them crisp (pixel art).
     function smooth(bool on)
@@ -1619,7 +1621,7 @@ function sprite(Texture texture, double x, double y, Color tint = WHITE)
         tint.b, tint.a)
 end
 # Draws a texture centered on a point, rotated and scaled.
-function sprite_at(Texture texture, Vec2 position, double rotation = 0, double scale = 1,
+function sprite_at(Texture texture, vector2 position, double rotation = 0, double scale = 1,
         Color tint = WHITE)
     var w = double(texture.width) * scale
     var h = double(texture.height) * scale
@@ -1631,7 +1633,7 @@ end
 # `origin`: a point of the drawn image, measured from its top left, which is placed at the
 # target's x and y. With the default origin the target is simply where the image goes. A
 # source with negative width or height is mirrored.
-function sprite_part(Texture texture, Rect source, Rect target, Vec2 origin = Vec2(0, 0),
+function sprite_part(Texture texture, Rect source, Rect target, vector2 origin = vector2(),
         double rotation = 0, Color tint = WHITE)
     nat.ap_texture_draw(texture.id, source.x, source.y, source.w, source.h, target.x, target.y,
         target.w, target.h, origin.x, origin.y, rotation, tint.r, tint.g, tint.b,
@@ -1692,10 +1694,10 @@ class Shader
     function set(string name, double value)
         nat.ap_shader_set(this.id, name, 1, value, 0, 0, 0)
     end
-    function set_vec2(string name, Vec2 value)
+    function set_vec2(string name, vector2 value)
         nat.ap_shader_set(this.id, name, 2, value.x, value.y, 0, 0)
     end
-    function set_vec3(string name, Vec3 value)
+    function set_vec3(string name, vector3 value)
         nat.ap_shader_set(this.id, name, 3, value.x, value.y, value.z, 0)
     end
     function set_color(string name, Color value)
@@ -1746,7 +1748,7 @@ class Font
     end
     # Where character `code` (0 to 255) is in the atlas, how far its corner is from the pen
     # position, and how far the pen advances.
-    function glyph(int code, Rect area, Vec2 offset, double advance)
+    function glyph(int code, Rect area, vector2 offset, double advance)
         nat.ap_font_glyph(this.id, code, area.x, area.y, area.w, area.h, offset.x, offset.y,
             advance)
     end
@@ -1757,7 +1759,7 @@ class Font
         var count = columns * math.max(atlas.height // cell_h, 1)
         for i in 0..<count do
             if first + i <= 255 do
-                font.glyph(first + i, atlas.cell(i, cell_w, cell_h), Vec2(0, 0), double(cell_w))
+                font.glyph(first + i, atlas.cell(i, cell_w, cell_h), vector2(), double(cell_w))
             end
         end
         return font
@@ -1778,9 +1780,9 @@ function text_centered(string content, double x, double y, double size = 16,
         color.a)
 end
 # The width and height the text takes at a size.
-function measure(string content, double size = 16, Font? font = null) returns Vec2
+function measure(string content, double size = 16, Font? font = null) returns vector2
     var id = font_id(font)
-    return Vec2(nat.ap_text_width(id, content, size), nat.ap_text_height(id, content, size))
+    return vector2(nat.ap_text_width(id, content, size), nat.ap_text_height(id, content, size))
 end
 private function font_id(Font? font) returns int
     if font != null do
@@ -1794,18 +1796,18 @@ end
 # A view of a 3D world. A positive `fov` (the vertical angle in degrees) gives perspective;
 # zero or less gives a flat (orthographic) view `-fov` units tall.
 struct Camera3D
-    Vec3 position
-    Vec3 target
-    Vec3 up = Vec3(0, 1, 0)
+    vector3 position
+    vector3 target
+    vector3 up = <vector3 0 1 0>
     double fov = 60
     double near = 0.05
     double far = 1000
 
     # The direction the camera looks in.
-    function forward() returns Vec3
+    function forward() returns vector3
         return (this.target - this.position).normalized()
     end
-    function right() returns Vec3
+    function right() returns vector3
         return this.forward().cross(this.up).normalized()
     end
 end
@@ -1842,17 +1844,17 @@ function end_3d()
     end
 end
 # A camera circling a point: `yaw` and `pitch` in degrees, `distance` away from it.
-function orbit(Vec3 target, double yaw, double pitch, double distance) returns Camera3D
+function orbit(vector3 target, double yaw, double pitch, double distance) returns Camera3D
     var p = math.clamp(pitch, -89.0, 89.0) * math.PI / 180
     var y = yaw * math.PI / 180
-    var offset = Vec3(math.cos(p) * math.sin(y), math.sin(p), math.cos(p) * math.cos(y)) * distance
+    var offset = vector3(math.cos(p) * math.sin(y), math.sin(p), math.cos(p) * math.cos(y)) * distance
     return Camera3D(target + offset, target)
 end
 # A first-person camera at a position looking along `yaw` (0 looks down -z) and `pitch`.
-function look(Vec3 position, double yaw, double pitch) returns Camera3D
+function look(vector3 position, double yaw, double pitch) returns Camera3D
     var p = math.clamp(pitch, -89.0, 89.0) * math.PI / 180
     var y = yaw * math.PI / 180
-    var direction = Vec3(math.sin(y) * math.cos(p), math.sin(p), -math.cos(y) * math.cos(p))
+    var direction = vector3(math.sin(y) * math.cos(p), math.sin(p), -math.cos(y) * math.cos(p))
     return Camera3D(position, position + direction)
 end
 
@@ -1922,7 +1924,7 @@ end
 # Builds a mesh from vertices and triangles.
 #
 #     var builder = aperture.MeshBuilder()
-#     var a = builder.vertex(Vec3(0, 0, 0), Vec3(0, 1, 0))
+#     var a = builder.vertex(vector3(), <vector3 0 1 0>)
 #     ...
 #     builder.triangle(a, b, c)
 #     var mesh = builder.build()
@@ -1937,7 +1939,7 @@ class MeshBuilder
         nat.ap_mesh_color(color.r, color.g, color.b, color.a)
     end
     # Adds a vertex and returns its index. `uv` is its place in a texture, 0 to 1.
-    function vertex(Vec3 position, Vec3 normal = Vec3(0, 1, 0), Vec2 uv = Vec2(0, 0)) returns int
+    function vertex(vector3 position, vector3 normal = <vector3 0 1 0>, vector2 uv = vector2()) returns int
         return nat.ap_mesh_vertex(position.x, position.y, position.z, normal.x, normal.y,
             normal.z, uv.x, uv.y)
     end
@@ -1964,8 +1966,8 @@ end
 
 # Draws a mesh at a position. `rotation` is degrees around x, y, and z; `size` scales it. A
 # material replaces the texture and lights the mesh physically (see Material).
-function draw(Mesh mesh, Vec3 position, Color tint = WHITE, Vec3 rotation = Vec3(0, 0, 0),
-        Vec3 size = Vec3(1, 1, 1), Texture? texture = null, Material? material = null)
+function draw(Mesh mesh, vector3 position, Color tint = WHITE, vector3 rotation = vector3(),
+        vector3 size = <vector3 1 1 1>, Texture? texture = null, Material? material = null)
     nat.ap_mesh_draw(mesh.id, texture_id(texture), material_id(material), position.x, position.y,
         position.z, rotation.x, rotation.y, rotation.z, size.x, size.y, size.z, tint.r, tint.g,
         tint.b, tint.a)
@@ -1977,8 +1979,8 @@ function draw_at(Mesh mesh, Mat4 placement, Material? material = null, Color tin
         tint.g, tint.b, tint.a)
 end
 # Draws a mesh with a material (the same as draw() with the material last).
-function draw_material(Mesh mesh, Material material, Vec3 position,
-        Vec3 rotation = Vec3(0, 0, 0), Vec3 size = Vec3(1, 1, 1), Color tint = WHITE)
+function draw_material(Mesh mesh, Material material, vector3 position,
+        vector3 rotation = vector3(), vector3 size = <vector3 1 1 1>, Color tint = WHITE)
     nat.ap_mesh_draw(mesh.id, 0, material.id, position.x, position.y, position.z, rotation.x,
         rotation.y, rotation.z, size.x, size.y, size.z, tint.r, tint.g, tint.b, tint.a)
 end
@@ -1996,8 +1998,8 @@ private function material_id(Material? material) returns int
 end
 # A placement as a matrix, the way draw() places a mesh: scaled by `size`, rotated by
 # `rotation` (degrees around x, then y, then z), then moved to `position`. For draw_many().
-function transform(Vec3 position, Vec3 rotation = Vec3(0, 0, 0),
-        Vec3 size = Vec3(1, 1, 1)) returns Mat4
+function transform(vector3 position, vector3 rotation = vector3(),
+        vector3 size = <vector3 1 1 1>) returns Mat4
     var a = rotation.x * math.PI / 180
     var b = rotation.y * math.PI / 180
     var c = rotation.z * math.PI / 180
@@ -2018,7 +2020,7 @@ end
 #
 #     Mat4[] trees = []
 #     for i in 0..<1000 do
-#         trees.push(ap.transform(Vec3(ap.random(-50, 50), 0, ap.random(-50, 50))))
+#         trees.push(ap.transform(vector3(ap.random(-50, 50), 0, ap.random(-50, 50))))
 #     end
 #     ap.draw_many(tree, trees, bark)
 function draw_many(Mesh mesh, Mat4[] transforms, Material? material = null,
@@ -2040,7 +2042,7 @@ end
 #     var gold = ap.Material(ap.hex("#ffc850"), 1, 0.3)
 #     var bricks = ap.Material(ap.WHITE, 0, 0.8, ap.load_texture("bricks.png"))
 #     bricks.normal_map(ap.load_texture("bricks_normal.png"))
-#     ap.draw_material(cube, bricks, Vec3(0, 0.5, 0))
+#     ap.draw_material(cube, bricks, <vector3 0 0.5 0>)
 class Material
     readonly int id
     private int session = 0
@@ -2161,7 +2163,7 @@ end
 #     var hero = ap.load_model("hero.glb")
 #     ...
 #     hero.play("Run", ap.time())
-#     ap.draw_model(hero, Vec3(0, 0, 0), ap.WHITE, Vec3(0, heading, 0))
+#     ap.draw_model(hero, vector3(), ap.WHITE, vector3(0, heading, 0))
 class Model
     readonly int id
     private int session = 0
@@ -2183,15 +2185,15 @@ class Model
         return nat.ap_model_triangles(this.id)
     end
     # The corners of the box around the model as loaded.
-    function low() returns Vec3
+    function low() returns vector3
         nat.ap_model_bounds(this.id)
-        return Vec3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
+        return vector3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
     end
-    function high() returns Vec3
+    function high() returns vector3
         nat.ap_model_bounds(this.id)
-        return Vec3(nat.ap_result(3), nat.ap_result(4), nat.ap_result(5))
+        return vector3(nat.ap_result(3), nat.ap_result(4), nat.ap_result(5))
     end
-    function size() returns Vec3
+    function size() returns vector3
         return this.high() - this.low()
     end
     # The model's materials, to change; changes show wherever the model is drawn.
@@ -2289,9 +2291,9 @@ class Model
             nat.ap_result(8), nat.ap_result(9), nat.ap_result(10), nat.ap_result(11),
             nat.ap_result(12), nat.ap_result(13), nat.ap_result(14), nat.ap_result(15))
     end
-    function node_position(string name) returns Vec3
+    function node_position(string name) returns vector3
         nat.ap_model_node_world(this.id, this.node(name))
-        return Vec3(nat.ap_result(12), nat.ap_result(13), nat.ap_result(14))
+        return vector3(nat.ap_result(12), nat.ap_result(13), nat.ap_result(14))
     end
     # A node's rotation relative to its parent, in the current pose.
     function node_rotation(string name) returns Quat
@@ -2308,7 +2310,7 @@ class Model
             nat.ap_result(8), nat.ap_result(9))
     end
     # Moves a node relative to its parent, keeping its rotation and scale.
-    function move_node(string name, Vec3 position)
+    function move_node(string name, vector3 position)
         var index = this.node(name)
         nat.ap_model_node_local(this.id, index)
         nat.ap_model_node_set(this.id, index, position.x, position.y, position.z,
@@ -2323,8 +2325,8 @@ function load_model(string path) returns Model
 end
 # Draws a model in its current pose, like draw() draws a mesh. A material replaces all of the
 # model's own.
-function draw_model(Model model, Vec3 position, Color tint = WHITE,
-        Vec3 rotation = Vec3(0, 0, 0), Vec3 size = Vec3(1, 1, 1), Material? material = null)
+function draw_model(Model model, vector3 position, Color tint = WHITE,
+        vector3 rotation = vector3(), vector3 size = <vector3 1 1 1>, Material? material = null)
     nat.ap_model_draw(model.id, material_id(material), position.x, position.y, position.z,
         rotation.x, rotation.y, rotation.z, size.x, size.y, size.z, tint.r, tint.g, tint.b,
         tint.a)
@@ -2357,7 +2359,7 @@ end
 # Draws what casts shadows, seen from the sun, until end_shadows(). Shadows fall within
 # `radius` of `center`; a smaller area gives sharper shadows. 3D drawing for the rest of the
 # frame is shadowed. scene_3d() does this for you.
-function begin_shadows(Vec3 center, double radius = 20)
+function begin_shadows(vector3 center, double radius = 20)
     nat.ap_shadow_begin(center.x, center.y, center.z, radius)
 end
 function end_shadows()
@@ -2375,7 +2377,7 @@ end
 #     while ap.frame() do
 #         ap.clear(ap.SKY)
 #         ap.scene_3d(camera, function()
-#             ap.draw(ground, Vec3(0, 0, 0))
+#             ap.draw(ground, vector3())
 #             ap.draw_model(hero, hero_position)
 #         end)
 #     end
@@ -2396,13 +2398,13 @@ end
 function pop_3d()
     nat.ap_pop3d()
 end
-function translate_3d(Vec3 by)
+function translate_3d(vector3 by)
     nat.ap_translate3d(by.x, by.y, by.z)
 end
-function rotate_3d(double degrees, Vec3 axis)
+function rotate_3d(double degrees, vector3 axis)
     nat.ap_rotate3d(degrees, axis.x, axis.y, axis.z)
 end
-function scale_3d(Vec3 by)
+function scale_3d(vector3 by)
     nat.ap_scale3d(by.x, by.y, by.z)
 end
 # Light that reaches everything.
@@ -2411,12 +2413,12 @@ function ambient(Color color)
 end
 # The directional light: the direction it shines in, its color, and how bright (1 as the color
 # is; with effects on, daylight can be brighter than white: 2 to 3 looks like a sunny day).
-function sun(Vec3 direction, Color color = WHITE, double strength = 1)
+function sun(vector3 direction, Color color = WHITE, double strength = 1)
     nat.ap_sun(direction.x, direction.y, direction.z, color.r, color.g, color.b)
     nat.ap_sun_strength(strength)
 end
 # Point light `index` (0 to 7) at a position, fading out at `range`.
-function light(int index, Vec3 position, Color color = WHITE, double range = 10)
+function light(int index, vector3 position, Color color = WHITE, double range = 10)
     nat.ap_light(index, position.x, position.y, position.z, color.r, color.g, color.b, range)
 end
 function light_off(int index)
@@ -2466,7 +2468,7 @@ class Sky
     # The haze around the sun, strongest at sunrise and sunset.
     Color glow = Color(255, 236, 210)
     # The direction toward the sun.
-    Vec3 toward_sun = Vec3(0.4, 0.8, 0.45)
+    vector3 toward_sun = <vector3 0.4 0.8 0.45>
     Color sun_color = Color(255, 250, 240)
     double sun_brightness = 40
     double sun_size = 1.2
@@ -2508,9 +2510,9 @@ class Sky
         var angle = (h - 6) / 12 * math.PI
         var tilt = this.path_tilt * math.PI / 180
         var heading = this.path_heading * math.PI / 180
-        var east = Vec3(math.cos(heading), 0, -math.sin(heading))
-        var south = Vec3(math.sin(heading), 0, math.cos(heading))
-        var high = Vec3(0, math.cos(tilt), 0) + south * math.sin(tilt)
+        var east = vector3(math.cos(heading), 0, -math.sin(heading))
+        var south = vector3(math.sin(heading), 0, math.cos(heading))
+        var high = vector3(0, math.cos(tilt), 0) + south * math.sin(tilt)
         this.toward_sun = (east * math.cos(angle) + high * math.sin(angle)).normalized()
         var elevation = math.asin(math.clamp(this.toward_sun.y, -1.0, 1.0)) * 180 / math.PI
         # Keys by the sun's elevation in degrees: night, twilight, sunrise, morning, day.
@@ -2556,7 +2558,7 @@ class Sky
         use_sky(this)
     end
     # The sky's color in a direction (without clouds), for fog and backgrounds that match it.
-    function color_at(Vec3 direction) returns Color
+    function color_at(vector3 direction) returns Color
         var d = direction.normalized()
         var t = math.pow(math.clamp(d.y, 0.0, 1.0), 0.5)
         var c = this.horizon.lerp(this.zenith, t) if d.y >= 0 else this.horizon.lerp(this.ground,
@@ -2847,7 +2849,7 @@ end
 #     ap.capture(true)
 #     var tint = ap.Pass("vec4 pass(vec2 uv) { vec3 c = texture(u_scene, uv).rgb; " +
 #         "return vec4(pow(c / (c + 1.0), vec3(1.0 / 2.2)) * u_color, 1.0); }")
-#     tint.set_vec3("u_color", ap.Vec3(1, 0.9, 0.8))
+#     tint.set_vec3("u_color", <vector3 1 0.9 0.8>)
 #     ...
 #     ap.end_3d()
 #     tint.run()                   # onto the window (or the canvas drawn to)
@@ -2869,8 +2871,8 @@ function capturing() returns bool
     return nat.ap_capturing()
 end
 # The size of the captured picture, in pixels (0 before the first capture).
-function scene_size() returns Vec2
-    return Vec2(double(nat.ap_scene_width()), double(nat.ap_scene_height()))
+function scene_size() returns vector2
+    return vector2(nat.ap_scene_width(), nat.ap_scene_height())
 end
 # Marks what 3D drawing draws from now on (1 to 255; 0 for unmarked), so passes can treat it
 # differently: keep the hero sharp, pixelate only the sign, outline only the enemies.
@@ -2975,10 +2977,10 @@ class Pass
     function set_bool(string name, bool value)
         nat.ap_pass_set_int(this.id, name, 1 if value else 0)
     end
-    function set_vec2(string name, Vec2 value)
+    function set_vec2(string name, vector2 value)
         nat.ap_pass_set(this.id, name, 2, value.x, value.y, 0, 0)
     end
-    function set_vec3(string name, Vec3 value)
+    function set_vec3(string name, vector3 value)
         nat.ap_pass_set(this.id, name, 3, value.x, value.y, value.z, 0)
     end
     function set_vec4(string name, double x, double y, double z, double w)
@@ -3043,7 +3045,7 @@ end
 function depth_write(bool on)
     nat.ap_depth_write(on)
 end
-function line_3d(Vec3 from, Vec3 to, Color color = WHITE)
+function line_3d(vector3 from, vector3 to, Color color = WHITE)
     nat.ap_line3d(from.x, from.y, from.z, to.x, to.y, to.z, color.r, color.g, color.b, color.a)
 end
 # A square grid of lines on the ground, centered on the origin.
@@ -3051,32 +3053,32 @@ function grid(int cells = 10, double spacing = 1, Color color = GRAY)
     nat.ap_grid(cells, spacing, color.r, color.g, color.b, color.a)
 end
 # The outline of a box between two corners.
-function box_lines(Vec3 low, Vec3 high, Color color = WHITE)
+function box_lines(vector3 low, vector3 high, Color color = WHITE)
     for i in 0..<4 do
         var x = low.x if i % 2 == 0 else high.x
         var z = low.z if i < 2 else high.z
-        line_3d(Vec3(x, low.y, z), Vec3(x, high.y, z), color)
+        line_3d(vector3(x, low.y, z), vector3(x, high.y, z), color)
     end
     for y in [low.y, high.y] do
-        line_3d(Vec3(low.x, y, low.z), Vec3(high.x, y, low.z), color)
-        line_3d(Vec3(high.x, y, low.z), Vec3(high.x, y, high.z), color)
-        line_3d(Vec3(high.x, y, high.z), Vec3(low.x, y, high.z), color)
-        line_3d(Vec3(low.x, y, high.z), Vec3(low.x, y, low.z), color)
+        line_3d(vector3(low.x, y, low.z), vector3(high.x, y, low.z), color)
+        line_3d(vector3(high.x, y, low.z), vector3(high.x, y, high.z), color)
+        line_3d(vector3(high.x, y, high.z), vector3(low.x, y, high.z), color)
+        line_3d(vector3(low.x, y, high.z), vector3(low.x, y, low.z), color)
     end
 end
 # A texture that always faces the camera: trees, particles, labels.
-function billboard(Texture texture, Vec3 position, double height = 1, Color tint = WHITE)
+function billboard(Texture texture, vector3 position, double height = 1, Color tint = WHITE)
     var width = height * double(texture.width) / double(texture.height)
     nat.ap_billboard(texture.id, 0, 0, double(texture.width), double(texture.height), position.x,
         position.y, position.z, width, height, tint.r, tint.g, tint.b, tint.a)
 end
 # Where a point in space appears on screen (for the camera of the last begin_3d).
-function project(Vec3 point) returns Vec2
+function project(vector3 point) returns vector2
     nat.ap_project(point.x, point.y, point.z)
-    return Vec2(nat.ap_result(0), nat.ap_result(1))
+    return vector2(nat.ap_result(0), nat.ap_result(1))
 end
 # Whether a point in space is in front of the camera and within its range.
-function visible(Vec3 point) returns bool
+function visible(vector3 point) returns bool
     nat.ap_project(point.x, point.y, point.z)
     var depth = nat.ap_result(2)
     return depth >= 0 and depth <= 1
@@ -3084,14 +3086,14 @@ end
 
 # A half-line in space.
 struct Ray
-    Vec3 origin
-    Vec3 direction
+    vector3 origin
+    vector3 direction
 
-    function at(double distance) returns Vec3
+    function at(double distance) returns vector3
         return this.origin + this.direction * distance
     end
     # The distance along the ray to a sphere, or -1 when it misses.
-    function hits_sphere(Vec3 center, double radius) returns double
+    function hits_sphere(vector3 center, double radius) returns double
         var to_center = center - this.origin
         var along = to_center.dot(this.direction)
         var closest = to_center.length_squared() - along * along
@@ -3108,7 +3110,7 @@ struct Ray
         return -1
     end
     # The distance along the ray to a box between two corners, or -1 when it misses.
-    function hits_box(Vec3 low, Vec3 high) returns double
+    function hits_box(vector3 low, vector3 high) returns double
         var near = -math.INF
         var far = math.INF
         var origin = [this.origin.x, this.origin.y, this.origin.z]
@@ -3133,7 +3135,7 @@ struct Ray
         return near if near >= 0 else far
     end
     # The distance along the ray to a plane through `point` facing `normal`, or -1.
-    function hits_plane(Vec3 point, Vec3 normal) returns double
+    function hits_plane(vector3 point, vector3 normal) returns double
         var facing = this.direction.dot(normal)
         if math.abs(facing) < 0.000000001 do
             return -1
@@ -3143,10 +3145,10 @@ struct Ray
     end
 end
 # The ray from the camera through a screen position (for picking with the mouse).
-function screen_ray(Vec2 screen) returns Ray
+function screen_ray(vector2 screen) returns Ray
     nat.ap_screen_ray(screen.x, screen.y)
-    return Ray(Vec3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2)),
-        Vec3(nat.ap_result(3), nat.ap_result(4), nat.ap_result(5)))
+    return Ray(vector3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2)),
+        vector3(nat.ap_result(3), nat.ap_result(4), nat.ap_result(5)))
 end
 
 # --- Collision -------------------------------------------------------------------------------
@@ -3155,8 +3157,8 @@ end
 struct Hit
     bool found = false
     double distance = -1
-    Vec3 point = Vec3(0, 0, 0)
-    Vec3 normal = Vec3(0, 1, 0)
+    vector3 point = vector3()
+    vector3 normal = <vector3 0 1 0>
     int group = 0
 end
 
@@ -3166,8 +3168,8 @@ end
 #
 #     var level = ap.World()
 #     level.add_model(ap.load_model("chapel.glb"))
-#     level.add_box(ap.Vec3(-20, -1, -20), ap.Vec3(20, 0, 20))     # the floor
-#     var door = level.add_box(ap.Vec3(2, 0, -0.1), ap.Vec3(3, 2.2, 0.1))
+#     level.add_box(<vector3 -20 -1 -20>, <vector3 20 0 20>)     # the floor
+#     var door = level.add_box(<vector3 2 0 -0.1>, <vector3 3 2.2 0.1>)
 #     level.enable(door, false)                                   # opened
 #
 # Everything added goes into a group, numbered from 1: each add makes a new one unless it is
@@ -3198,7 +3200,7 @@ class World
         return group if group > 0 else nat.ap_world_group(this.id)
     end
     # A box between two corners, along the axes.
-    function add_box(Vec3 low, Vec3 high, int group = 0) returns int
+    function add_box(vector3 low, vector3 high, int group = 0) returns int
         var g = this.into(group)
         var center = (low + high) * 0.5
         var size = high - low
@@ -3207,7 +3209,7 @@ class World
         return g
     end
     # A box of `size` around `center`, turned by `rotation` (degrees, as draw turns a cube).
-    function add_cube(Vec3 center, Vec3 size, Vec3 rotation = Vec3(0, 0, 0),
+    function add_cube(vector3 center, vector3 size, vector3 rotation = vector3(),
             int group = 0) returns int
         var g = this.into(group)
         nat.ap_world_box(this.id, g, center.x, center.y, center.z, rotation.x, rotation.y,
@@ -3215,16 +3217,16 @@ class World
         return g
     end
     # A mesh's triangles, placed as draw(mesh, position, tint, rotation, size) would draw it.
-    function add_mesh(Mesh mesh, Vec3 position = Vec3(0, 0, 0), Vec3 rotation = Vec3(0, 0, 0),
-            Vec3 size = Vec3(1, 1, 1), int group = 0) returns int
+    function add_mesh(Mesh mesh, vector3 position = vector3(), vector3 rotation = vector3(),
+            vector3 size = <vector3 1 1 1>, int group = 0) returns int
         var g = this.into(group)
         nat.ap_world_mesh(this.id, g, mesh.id, position.x, position.y, position.z, rotation.x,
             rotation.y, rotation.z, size.x, size.y, size.z)
         return g
     end
     # A model's triangles, placed as draw_model would draw it, in its current pose.
-    function add_model(Model model, Vec3 position = Vec3(0, 0, 0),
-            Vec3 rotation = Vec3(0, 0, 0), Vec3 size = Vec3(1, 1, 1),
+    function add_model(Model model, vector3 position = vector3(),
+            vector3 rotation = vector3(), vector3 size = <vector3 1 1 1>,
             int group = 0) returns int
         var g = this.into(group)
         nat.ap_world_model(this.id, g, model.id, position.x, position.y, position.z, rotation.x,
@@ -3232,7 +3234,7 @@ class World
         return g
     end
     # Triangles from a list of points, three per triangle.
-    function add_triangles(Vec3[] points, int group = 0) returns int
+    function add_triangles(vector3[] points, int group = 0) returns int
         var g = this.into(group)
         nat.ap_world_triangles(this.id, g, points, points.length)
         return g
@@ -3264,7 +3266,7 @@ class World
             int(nat.ap_world_result(6)))
     end
     # Whether there is a clear line between two points.
-    function sees(Vec3 from, Vec3 to) returns bool
+    function sees(vector3 from, vector3 to) returns bool
         var gap = to - from
         var length = gap.length()
         if length < 0.000001 do
@@ -3273,12 +3275,12 @@ class World
         return not this.raycast(Ray(from, gap / length), length).found
     end
     # Whether a sphere touches anything.
-    function overlaps(Vec3 center, double radius) returns bool
+    function overlaps(vector3 center, double radius) returns bool
         return nat.ap_world_overlaps(this.id, center.x, center.y, center.z, radius)
     end
     # How far a sphere gets from `from` toward `to` before it touches anything, 0 to 1: a
     # camera behind a player can be put at from.lerp(to, fraction) to stay out of walls.
-    function sweep(Vec3 from, Vec3 to, double radius) returns double
+    function sweep(vector3 from, vector3 to, double radius) returns double
         return nat.ap_world_sweep(this.id, from.x, from.y, from.z, to.x, to.y, to.z, radius)
     end
     # Draws every triangle's edges (between begin_3d and end_3d).
@@ -3292,8 +3294,8 @@ class World
         end
     end
 end
-private function result_vec3(int first) returns Vec3
-    return Vec3(nat.ap_world_result(first), nat.ap_world_result(first + 1),
+private function result_vec3(int first) returns vector3
+    return vector3(nat.ap_world_result(first), nat.ap_world_result(first + 1),
         nat.ap_world_result(first + 2))
 end
 
@@ -3303,18 +3305,18 @@ end
 # high, and follows the ground down slopes and stairs (up to `snap` below) instead of
 # launching off them.
 #
-#     var player = ap.Body(ap.Vec3(0, 0, 0))
+#     var player = ap.Body(vector3())
 #     while ap.tick(60) do
 #         var wish = ...                                 # from input, along the ground
-#         player.velocity = ap.Vec3(wish.x * 6, player.velocity.y, wish.z * 6)
+#         player.velocity = vector3(wish.x * 6, player.velocity.y, wish.z * 6)
 #         if player.grounded and jump do
 #             player.velocity.y = 7
 #         end
 #         player.update(level)                           # gravity, then move
 #     end
 class Body
-    Vec3 position
-    Vec3 velocity = Vec3(0, 0, 0)
+    vector3 position
+    vector3 velocity = vector3()
     double radius = 0.35
     double height = 1.8
     double slope = 50
@@ -3324,12 +3326,12 @@ class Body
     bool grounded = false
     bool hit_wall = false
     bool hit_ceiling = false
-    Vec3 ground_normal = Vec3(0, 1, 0)
-    Vec3 wall_normal = Vec3(0, 0, 0)
+    vector3 ground_normal = <vector3 0 1 0>
+    vector3 wall_normal = vector3()
     int ground_group = 0
 
     # Moves by `motion` (not scaled by time), colliding with the world.
-    function move(World world, Vec3 motion)
+    function move(World world, vector3 motion)
         nat.ap_world_move(world.id, this.position.x, this.position.y, this.position.z, motion.x,
             motion.y, motion.z, this.radius, this.height, this.slope, this.step, this.snap,
             this.grounded)
@@ -3348,19 +3350,19 @@ class Body
         var dt = delta()
         var v = this.velocity
         if not this.grounded or v.y > 0 do
-            v = Vec3(v.x, v.y - gravity * dt, v.z)
+            v .= down(gravity * dt)
         end
         this.move(world, v * dt)
         if this.grounded and v.y < 0 do
-            v = Vec3(v.x, 0, v.z)
+            v = vector3(v.x, 0, v.z)
         end
         if this.hit_ceiling and v.y > 0 do
-            v = Vec3(v.x, 0, v.z)
+            v = vector3(v.x, 0, v.z)
         end
         if this.hit_wall do
-            var n = Vec3(this.wall_normal.x, 0, this.wall_normal.z)
+            var n = vector3(this.wall_normal.x, 0, this.wall_normal.z)
             if n.length() > 0.000001 do
-                n = n.normalized()
+                n .= normalized()
                 var into = v.dot(n)
                 if into < 0 do
                     v = v - n * into
@@ -3370,11 +3372,11 @@ class Body
         this.velocity = v
     end
     # The middle and the top of the capsule.
-    function center() returns Vec3
-        return this.position + Vec3(0, this.height / 2, 0)
+    function center() returns vector3
+        return this.position + vector3(0, this.height / 2, 0)
     end
-    function top() returns Vec3
-        return this.position + Vec3(0, this.height, 0)
+    function top() returns vector3
+        return this.position + vector3(0, this.height, 0)
     end
     # Whether two bodies' capsules overlap.
     function overlaps(Body other) returns bool
@@ -3386,7 +3388,7 @@ class Body
                 other.position.y >= this.position.y + this.height do
             return 0
         end
-        var gap = Vec2(this.position.x - other.position.x, this.position.z - other.position.z)
+        var gap = vector2(this.position.x - other.position.x, this.position.z - other.position.z)
         return math.max(this.radius + other.radius - gap.length(), 0.0)
     end
     # Pushes two overlapping bodies apart side to side, half each (all of it for the other
@@ -3397,8 +3399,8 @@ class Body
         if depth <= 0 do
             return
         end
-        var gap = Vec3(this.position.x - other.position.x, 0, this.position.z - other.position.z)
-        var away = gap.normalized() if gap.length() > 0.000001 else Vec3(1, 0, 0)
+        var gap = vector3(this.position.x - other.position.x, 0, this.position.z - other.position.z)
+        var away = gap.normalized() if gap.length() > 0.000001 else <vector3 1 0 0>
         if this_one_stays do
             other.move(world, away * -depth)
             return
@@ -3424,7 +3426,7 @@ end
 # walker could step between them. Build it once (it takes a moment for a large level), and
 # again with rebuild() when the World changes.
 #
-#     var nav = ap.NavGrid(level, ap.Vec3(-30, -1, -30), ap.Vec3(30, 10, 30))
+#     var nav = ap.NavGrid(level, <vector3 -30 -1 -30>, <vector3 30 10 30>)
 #     var path = nav.find(enemy.position, player.position)
 #     if path.found() do
 #         ...path.points...                      # from the enemy to the player
@@ -3440,7 +3442,7 @@ class NavGrid
     readonly double height
     private bool live = true
 
-    constructor(World world, Vec3 low, Vec3 high, double cell = 0.5, double radius = 0.4,
+    constructor(World world, vector3 low, vector3 high, double cell = 0.5, double radius = 0.4,
             double height = 1.8, double step = 0.35, double slope = 45)
         this.world = world
         this.cell = cell
@@ -3471,36 +3473,36 @@ class NavGrid
     # wherever it can, turning only at corners; without, it visits every cell. When the goal
     # can't be reached, it leads as near as it can get (found() is false) unless `partial`
     # is false, when it is empty.
-    function find(Vec3 from, Vec3 to, bool smooth = true, bool partial = true) returns Path
+    function find(vector3 from, vector3 to, bool smooth = true, bool partial = true) returns Path
         var count = nat.ap_nav_find(this.id, from.x, from.y, from.z, to.x, to.y, to.z, smooth,
             partial)
-        Vec3[] points = []
+        vector3[] points = []
         for i in 0..<count do
-            points.push(Vec3(nat.ap_nav_point(this.id, i, 0), nat.ap_nav_point(this.id, i, 1),
+            points.push(vector3(nat.ap_nav_point(this.id, i, 0), nat.ap_nav_point(this.id, i, 1),
                 nat.ap_nav_point(this.id, i, 2)))
         end
         return Path(points, count > 0 and nat.ap_nav_reached(this.id))
     end
     # Whether a walker can stand at a point (its feet there, give or take a step).
-    function walkable(Vec3 at) returns bool
+    function walkable(vector3 at) returns bool
         return nat.ap_nav_walkable(this.id, at.x, at.y, at.z)
     end
     # The nearest place to stand, within `within` units, or null.
-    function nearest(Vec3 at, double within = 3) returns Vec3?
+    function nearest(vector3 at, double within = 3) returns vector3?
         if not nat.ap_nav_nearest(this.id, at.x, at.y, at.z, within) do
             return null
         end
-        return Vec3(nat.ap_nav_result(0), nat.ap_nav_result(1), nat.ap_nav_result(2))
+        return vector3(nat.ap_nav_result(0), nat.ap_nav_result(1), nat.ap_nav_result(2))
     end
     # Makes the floors in a box cost more to cross (2 is twice as far: paths go around unless
     # the way around is longer), or less (0.5: roads). 1 is normal.
-    function cost(Vec3 low, Vec3 high, double cost)
+    function cost(vector3 low, vector3 high, double cost)
         nat.ap_nav_cost(this.id, low.x, low.y, low.z, high.x, high.y, high.z,
             math.max(cost, 0.01))
     end
     # Closes the floors in a box to paths (a locked door, a fire), until cost() or rebuild()
     # opens them again.
-    function block(Vec3 low, Vec3 high)
+    function block(vector3 low, vector3 high)
         nat.ap_nav_cost(this.id, low.x, low.y, low.z, high.x, high.y, high.z, -1)
     end
     # Draws a cross on every place to stand (red where blocked, orange where costly), or
@@ -3518,7 +3520,7 @@ end
 # A way through a NavGrid: `points` from the start to the end, and whether it reaches the
 # goal (`complete`).
 class Path
-    Vec3[] points = []
+    vector3[] points = []
     bool complete = false
     # Whether there is a way at all, to the goal.
     function found() returns bool
@@ -3534,7 +3536,7 @@ class Path
     end
     function draw(Color color = YELLOW)
         for i in 1..<this.points.length do
-            var lift = Vec3(0, 0.08, 0)
+            var lift = <vector3 0 0.08 0>
             line_3d(this.points[i - 1] + lift, this.points[i] + lift, color)
         end
     end
@@ -3548,7 +3550,7 @@ end
 #     var follow = ap.PathFollower(nav)
 #     ...
 #     var way = follow.direction(enemy.position, player.position)
-#     enemy.velocity = ap.Vec3(way.x * 3, enemy.velocity.y, way.z * 3)
+#     enemy.velocity = vector3(way.x * 3, enemy.velocity.y, way.z * 3)
 #     enemy.update(level)
 class PathFollower
     NavGrid nav
@@ -3559,12 +3561,12 @@ class PathFollower
     double arrive = 0.5
     Path path = Path()
     int next = 1
-    private Vec3 goal = Vec3(0, 0, 0)
+    private vector3 goal = vector3()
     private double since = 1e9
     private bool started = false
 
     # The way to head from `position` toward `goal`, along a path.
-    function direction(Vec3 position, Vec3 goal, double dt = -1) returns Vec3
+    function direction(vector3 position, vector3 goal, double dt = -1) returns vector3
         var h = dt if dt >= 0 else delta()
         this.since += h
         if not this.started or this.since >= this.repath or (goal - this.goal).length() > this.moved do
@@ -3576,7 +3578,7 @@ class PathFollower
         end
         var points = this.path.points
         if points.length < 2 do
-            return Vec3(0, 0, 0)
+            return vector3()
         end
         # Past the corners already reached (and any it has cut).
         while this.next < points.length - 1 and flat_distance(position, points[this.next]) < this.reach do
@@ -3584,17 +3586,17 @@ class PathFollower
         end
         var target = points[this.next]
         var last = this.next == points.length - 1
-        var gap = Vec3(target.x - position.x, 0, target.z - position.z)
+        var gap = vector3(target.x - position.x, 0, target.z - position.z)
         if last and gap.length() < this.arrive do
-            return Vec3(0, 0, 0)
+            return vector3()
         end
         if gap.length() < 1e-6 do
-            return Vec3(0, 0, 0)
+            return vector3()
         end
         return gap.normalized()
     end
     # Whether it is at the goal (on a path that reaches it).
-    function arrived(Vec3 position) returns bool
+    function arrived(vector3 position) returns bool
         return this.path.complete and this.path.points.length > 0 and
             flat_distance(position, this.path.points[this.path.points.length - 1]) < this.arrive
     end
@@ -3606,7 +3608,7 @@ class PathFollower
         this.path.draw(color)
     end
 end
-private function flat_distance(Vec3 a, Vec3 b) returns double
+private function flat_distance(vector3 a, vector3 b) returns double
     var dx = a.x - b.x
     var dz = a.z - b.z
     return math.sqrt(dx * dx + dz * dz)
@@ -3616,14 +3618,14 @@ end
 
 # A rotation of `degrees` around x, then y, then z: the way draw() turns things, and how clip
 # keys give a bone's turn.
-function euler(Vec3 degrees) returns Quat
-    var x = Quat.from_axis_angle(Vec3(1, 0, 0), degrees.x)
-    var y = Quat.from_axis_angle(Vec3(0, 1, 0), degrees.y)
-    var z = Quat.from_axis_angle(Vec3(0, 0, 1), degrees.z)
+function euler(vector3 degrees) returns Quat
+    var x = Quat.from_axis_angle(<vector3 1 0 0>, degrees.x)
+    var y = Quat.from_axis_angle(<vector3 0 1 0>, degrees.y)
+    var z = Quat.from_axis_angle(<vector3 0 0 1>, degrees.z)
     return z * y * x
 end
 # The degrees around x, then y, then z that make a rotation (the inverse of euler()).
-function euler_of(Quat rotation) returns Vec3
+function euler_of(Quat rotation) returns vector3
     var m = rotation.normalized().to_matrix()
     var sb = math.clamp(-m.m2, -1.0, 1.0)
     var b = math.asin(sb)
@@ -3636,7 +3638,7 @@ function euler_of(Quat rotation) returns Vec3
         a = math.atan2(m.m4 * sb, m.m5)
     end
     var k = 180 / math.PI
-    return Vec3(a * k, b * k, c * k)
+    return vector3(a * k, b * k, c * k)
 end
 
 # How keys of a clip run into the next one. EASE_SMOOTH (the default) passes through every key
@@ -3733,12 +3735,12 @@ class Spring
 end
 # A Spring for positions and directions.
 class Spring3
-    Vec3 value = Vec3(0, 0, 0)
+    vector3 value = vector3()
     double frequency = 3
     double damping = 1
-    Vec3 velocity = Vec3(0, 0, 0)
+    vector3 velocity = vector3()
 
-    function update(Vec3 target, double dt = -1) returns Vec3
+    function update(vector3 target, double dt = -1) returns vector3
         var h = dt if dt >= 0 else delta()
         var w = 2 * math.PI * this.frequency
         var f = 1 + 2 * h * this.damping * w
@@ -3758,9 +3760,9 @@ end
 # pose is the rest pose). `keyed` marks the bones something has set, so layers change only
 # those. Animators and clips fill poses; Rig.pose is the one that is drawn.
 class Pose
-    Vec3[] moves = []
+    vector3[] moves = []
     Quat[] turns = []
-    Vec3[] scales = []
+    vector3[] scales = []
     bool[] keyed = []
 
     constructor(int bones = 0)
@@ -3768,9 +3770,9 @@ class Pose
     end
     function resize(int bones)
         while this.turns.length < bones do
-            this.moves.push(Vec3(0, 0, 0))
+            this.moves.push(vector3())
             this.turns.push(Quat())
-            this.scales.push(Vec3(1, 1, 1))
+            this.scales.push(<vector3 1 1 1>)
             this.keyed.push(false)
         end
     end
@@ -3780,9 +3782,9 @@ class Pose
     # Back to the rest pose.
     function reset()
         for i in 0..<this.turns.length do
-            this.moves[i] = Vec3(0, 0, 0)
+            this.moves[i] = vector3()
             this.turns[i] = Quat()
-            this.scales[i] = Vec3(1, 1, 1)
+            this.scales[i] = <vector3 1 1 1>
             this.keyed[i] = false
         end
     end
@@ -3810,9 +3812,9 @@ class Pose
             if only_keyed and not other.keyed[i] do
                 continue
             end
-            this.moves[i] = this.moves[i].lerp(other.moves[i], w)
-            this.turns[i] = this.turns[i].slerp(other.turns[i], w)
-            this.scales[i] = this.scales[i].lerp(other.scales[i], w)
+            this.moves[i] .= lerp(other.moves[i], w)
+            this.turns[i] .= slerp(other.turns[i], w)
+            this.scales[i] .= lerp(other.scales[i], w)
             this.keyed[i] = this.keyed[i] or other.keyed[i]
         end
     end
@@ -3842,13 +3844,13 @@ class Bone
     readonly string name
     readonly int index
     readonly int parent
-    Vec3 rest_position
+    vector3 rest_position
     Quat rest_turn
-    Vec3 rest_scale = Vec3(1, 1, 1)
+    vector3 rest_scale = <vector3 1 1 1>
     # The end of the bone, from its origin in its own space: its first child's place unless
     # set. Dangling chains and drawn bones use it.
-    Vec3 tip = Vec3(0, 0, 0)
-    Vec3 at = Vec3(0, 0, 0)
+    vector3 tip = vector3()
+    vector3 at = vector3()
     Quat facing = Quat()
     Mat4 global = Mat4()
 end
@@ -3867,16 +3869,16 @@ end
 class Collider
     int bone
     double radius
-    Vec3 start
-    Vec3 finish
+    vector3 start
+    vector3 finish
 end
 private class Dangle
     int[] bones
     double stiffness
     double damping
     double gravity
-    Vec3[] points = []
-    Vec3[] previous = []
+    vector3[] points = []
+    vector3[] previous = []
     double last_dt = 0
     # The turns as animated, and as the swing left them: when nothing poses the rig between
     # frames, the next swing starts again from the animated ones.
@@ -3886,8 +3888,8 @@ end
 private class Cape
     Cloth cloth
     int bone
-    Vec3 left
-    Vec3 right
+    vector3 left
+    vector3 right
     bool placed = false
 end
 
@@ -3897,10 +3899,10 @@ end
 # one from a model (from_model), or start from humanoid().
 #
 #     var rig = ap.Rig()
-#     rig.bone("body", "", ap.Vec3(0, 1, 0))
-#     rig.bone("head", "body", ap.Vec3(0, 0.6, 0))
+#     rig.bone("body", "", <vector3 0 1 0>)
+#     rig.bone("head", "body", <vector3 0 0.6 0>)
 #     rig.part("body", ap.capsule(0.3, 1.2), clay)
-#     rig.part("head", ap.sphere(0.25), clay, ap.Vec3(0, 0.2, 0))
+#     rig.part("head", ap.sphere(0.25), clay, <vector3 0 0.2 0>)
 #     ...
 #     rig.place(position, heading)
 #     rig.look_at(["head"], player)
@@ -3918,7 +3920,7 @@ class Rig
     # Where the rig is in the world (see place()).
     Mat4 placement = Mat4()
     # Wind for dangling chains, as an acceleration.
-    Vec3 wind = Vec3(0, 0, 0)
+    vector3 wind = vector3()
     # For a rig from a model: the bone of each of the model's nodes.
     int[] model_nodes = []
     private map<string, int> names = {}
@@ -3927,8 +3929,8 @@ class Rig
 
     # Adds a bone `offset` from its parent ("" for a root), turned by `rotation` degrees at
     # rest. Parents come before their children.
-    function bone(string name, string parent = "", Vec3 offset = Vec3(0, 0, 0),
-            Vec3 rotation = Vec3(0, 0, 0)) returns Bone
+    function bone(string name, string parent = "", vector3 offset = vector3(),
+            vector3 rotation = vector3()) returns Bone
         if name in this.names do
             throw ValueError("the rig already has a bone '{name}'")
         end
@@ -3937,7 +3939,7 @@ class Rig
         this.names[name] = b.index
         this.bones.push(b)
         this.pose.resize(this.bones.length)
-        if up >= 0 and this.bones[up].tip == Vec3(0, 0, 0) do
+        if up >= 0 and this.bones[up].tip == vector3() do
             this.bones[up].tip = offset
         end
         return b
@@ -3981,15 +3983,15 @@ class Rig
     end
     # Draws a mesh with a bone, placed `offset` from it, turned by `rotation` degrees, scaled
     # by `size`. Several parts can share a bone.
-    function part(string bone, Mesh mesh, Material? material = null, Vec3 offset = Vec3(0, 0, 0),
-            Vec3 rotation = Vec3(0, 0, 0), Vec3 size = Vec3(1, 1, 1), Color tint = WHITE,
+    function part(string bone, Mesh mesh, Material? material = null, vector3 offset = vector3(),
+            vector3 rotation = vector3(), vector3 size = <vector3 1 1 1>, Color tint = WHITE,
             string name = "")
         this.parts.push(Part(this.index(bone), mesh, null, material, transform(offset, rotation,
             size), tint, name))
     end
     # Draws a model with a bone (a sword in a hand, a hat on a head).
-    function attach(string bone, Model model, Vec3 offset = Vec3(0, 0, 0),
-            Vec3 rotation = Vec3(0, 0, 0), Vec3 size = Vec3(1, 1, 1), Color tint = WHITE,
+    function attach(string bone, Model model, vector3 offset = vector3(),
+            vector3 rotation = vector3(), vector3 size = <vector3 1 1 1>, Color tint = WHITE,
             string name = "")
         this.parts.push(Part(this.index(bone), null, model, null, transform(offset, rotation,
             size), tint, name))
@@ -4007,15 +4009,15 @@ class Rig
     end
     # A sphere (or capsule from `start` to `finish`) with a bone, in the bone's space, that
     # dangling chains and capes keep out of.
-    function collider(string bone, double radius, Vec3 start = Vec3(0, 0, 0),
-            Vec3? finish = null)
+    function collider(string bone, double radius, vector3 start = vector3(),
+            vector3? finish = null)
         this.colliders.push(Collider(this.index(bone), radius, start, finish otherwise start))
     end
 
     # Where the rig stands: at `position`, turned `heading` degrees around y (0 faces +z),
     # `size` times as large.
-    function place(Vec3 position, double heading = 0, double size = 1)
-        this.placement = transform(position, Vec3(0, heading, 0), Vec3(size, size, size))
+    function place(vector3 position, double heading = 0, double size = 1)
+        this.placement = transform(position, vector3(0, heading, 0), vector3(size, size, size))
     end
     # Back to the rest pose.
     function rest()
@@ -4028,7 +4030,7 @@ class Rig
             var position = b.rest_position + this.pose.moves[i]
             var turn = (b.rest_turn * this.pose.turns[i]).normalized()
             var s = this.pose.scales[i]
-            var scale = Vec3(b.rest_scale.x * s.x, b.rest_scale.y * s.y, b.rest_scale.z * s.z)
+            var scale = vector3(b.rest_scale.x * s.x, b.rest_scale.y * s.y, b.rest_scale.z * s.z)
             var local = Mat4.translation(position) * turn.to_matrix() * Mat4.scaling(scale)
             if b.parent < 0 do
                 b.global = local
@@ -4048,20 +4050,20 @@ class Rig
         return this.placement * this.bones[this.index(name)].global
     end
     # A point in a bone's space, in the world (its origin unless `local` is given).
-    function position(string name, Vec3 local = Vec3(0, 0, 0)) returns Vec3
+    function position(string name, vector3 local = vector3()) returns vector3
         this.solve()
         return (this.placement * this.bones[this.index(name)].global).transform_point(local)
     end
     # Which way a bone's own axis points in the world (+z, forward, unless given).
-    function direction(string name, Vec3 axis = Vec3(0, 0, 1)) returns Vec3
+    function direction(string name, vector3 axis = <vector3 0 0 1>) returns vector3
         this.solve()
         var b = this.bones[this.index(name)]
         return this.placement.transform_direction(b.facing.rotate(axis)).normalized()
     end
-    private function to_rig(Vec3 world) returns Vec3
+    private function to_rig(vector3 world) returns vector3
         return this.placement.inverted().transform_point(world)
     end
-    private function rig_direction(Vec3 world) returns Vec3
+    private function rig_direction(vector3 world) returns vector3
         return this.placement.inverted().transform_direction(world)
     end
     # Sets a bone's rotation in the rig, keeping the rest of its pose.
@@ -4075,13 +4077,13 @@ class Rig
 
     # Turns a bone further by `degrees` (around x, y, z in its own space), on top of its pose:
     # a nod, a lean, an aim offset.
-    function turn(string name, Vec3 degrees, double weight = 1)
+    function turn(string name, vector3 degrees, double weight = 1)
         var i = this.index(name)
         this.pose.turns[i] = (this.pose.turns[i] * Quat().slerp(euler(degrees), weight)).normalized()
         this.pose.keyed[i] = true
     end
     # Moves a bone further by `offset` (in its parent's space).
-    function shift(string name, Vec3 offset)
+    function shift(string name, vector3 offset)
         var i = this.index(name)
         this.pose.moves[i] = this.pose.moves[i] + offset
         this.pose.keyed[i] = true
@@ -4090,9 +4092,9 @@ class Rig
     # axis points at a point in the world, sharing the turn among them so it looks natural;
     # at most `limit` degrees in all, and `weight` of the way (0 to 1).
     #
-    #     rig.look_at(["chest", "neck", "head"], player.position, 1, ap.Vec3(0, 0, 1), 70)
-    function look_at(string[] chain, Vec3 target, double weight = 1,
-            Vec3 forward = Vec3(0, 0, 1), double limit = 80)
+    #     rig.look_at(["chest", "neck", "head"], player.position, 1, <vector3 0 0 1>, 70)
+    function look_at(string[] chain, vector3 target, double weight = 1,
+            vector3 forward = <vector3 0 0 1>, double limit = 80)
         if weight <= 0 or chain.length == 0 do
             return
         end
@@ -4118,7 +4120,7 @@ class Rig
         this.solve()
     end
     # Turns one bone so its `forward` axis points at a point (a turret, an eye).
-    function aim(string name, Vec3 target, double weight = 1, Vec3 forward = Vec3(0, 0, 1),
+    function aim(string name, vector3 target, double weight = 1, vector3 forward = <vector3 0 0 1>,
             double limit = 180)
         this.look_at([name], target, weight, forward, limit)
     end
@@ -4128,7 +4130,7 @@ class Rig
     # rotation it had, so a planted foot stays flat. Returns whether the point was in reach.
     #
     #     rig.reach("thigh_l", "shin_l", "foot_l", ground_point, knee_front, weight)
-    function reach(string upper, string lower, string last, Vec3 target, Vec3? pole = null,
+    function reach(string upper, string lower, string last, vector3 target, vector3? pole = null,
             double weight = 1) returns bool
         if weight <= 0 do
             return true
@@ -4155,7 +4157,7 @@ class Rig
                 bend = (c - a).cross(this.to_rig(pole) - a)
             end
             if bend.length() < 1e-6 do
-                bend = this.bones[ia].facing.rotate(Vec3(-1, 0, 0))
+                bend = this.bones[ia].facing.rotate(<vector3 -1 0 0>)
             end
         end
         var axis0 = bend.normalized()
@@ -4204,7 +4206,7 @@ class Rig
     end
     # Bends a chain of any length (a tail, a tentacle, a crane's arm) so its last bone's tip
     # reaches toward a point, a few passes over the chain from the end back.
-    function chain_reach(string[] chain, Vec3 target, int passes = 8, double weight = 1)
+    function chain_reach(string[] chain, vector3 target, int passes = 8, double weight = 1)
         if chain.length == 0 or weight <= 0 do
             return
         end
@@ -4242,7 +4244,7 @@ class Rig
     # Hangs a cloth from a bone like a cape: its top edge from `left` to `right` (in the
     # bone's space) moves with the bone, and the rest falls, flows, and stays out of the
     # rig's colliders. simulate() moves it and draw() draws it.
-    function cape(Cloth cloth, string bone, Vec3 left, Vec3 right)
+    function cape(Cloth cloth, string bone, vector3 left, vector3 right)
         this.capes.push(Cape(cloth, this.index(bone), left, right))
     end
     # Moves the dangling chains and capes on by `dt` seconds (delta() unless given). Call it
@@ -4262,7 +4264,7 @@ class Rig
                 var across = m.transform_direction(c.right - c.left)
                 var width = across.length()
                 var x = across.normalized()
-                var y = Vec3(0, 1, 0)
+                var y = <vector3 0 1 0>
                 var z = x.cross(y).normalized()
                 y = z.cross(x)
                 var frame = Mat4(x.x * width / cloth.width, x.y * width / cloth.width,
@@ -4278,7 +4280,7 @@ class Rig
             cloth.clear_colliders()
             for col in this.colliders do
                 var cm = this.placement * this.bones[col.bone].global
-                var scale = this.placement.transform_direction(Vec3(1, 0, 0)).length()
+                var scale = this.placement.transform_direction(<vector3 1 0 0>).length()
                 if col.start == col.finish do
                     cloth.sphere(cm.transform_point(col.start), col.radius * scale)
                 else do
@@ -4320,13 +4322,13 @@ class Rig
             math.min(h / math.max(d.last_dt, 1e-5), 2.0)
         d.last_dt = h
         var spring = math.max(d.stiffness, 0.0) * 300
-        var fall = (Vec3(0, -d.gravity, 0) + this.wind) * (h * h)
-        var scale = this.placement.transform_direction(Vec3(1, 0, 0)).length()
+        var fall = (vector3(0, -d.gravity, 0) + this.wind) * (h * h)
+        var scale = this.placement.transform_direction(<vector3 1 0 0>).length()
         for n, i in d.bones do
             this.solve()
             var b = this.bones[i]
             var m = this.placement * b.global
-            var origin = m.transform_point(Vec3(0, 0, 0))
+            var origin = m.transform_point(vector3())
             var target = m.transform_point(b.tip)
             var length = (target - origin).length()
             var p = d.points[n]
@@ -4394,19 +4396,19 @@ class Rig
         this.solve()
         for b in this.bones do
             var m = this.placement * b.global
-            var at = m.transform_point(Vec3(0, 0, 0))
+            var at = m.transform_point(vector3())
             if b.parent >= 0 do
-                line_3d((this.placement * this.bones[b.parent].global).transform_point(Vec3(0, 0, 0)),
+                line_3d((this.placement * this.bones[b.parent].global).transform_point(vector3()),
                     at, color)
             end
             var tip = m.transform_point(b.tip)
-            if b.tip != Vec3(0, 0, 0) do
+            if b.tip != vector3() do
                 line_3d(at, tip, color.fade(0.5))
             end
             var r = 0.02
-            line_3d(at - Vec3(r, 0, 0), at + Vec3(r, 0, 0), joints)
-            line_3d(at - Vec3(0, r, 0), at + Vec3(0, r, 0), joints)
-            line_3d(at - Vec3(0, 0, r), at + Vec3(0, 0, r), joints)
+            line_3d(at - vector3(r, 0, 0), at + vector3(r, 0, 0), joints)
+            line_3d(at - vector3(0, r, 0), at + vector3(0, r, 0), joints)
+            line_3d(at - vector3(0, 0, r), at + vector3(0, 0, r), joints)
         end
     end
 
@@ -4425,9 +4427,9 @@ class Rig
             nat.ap_model_node_rest(model.id, node)
             var b = Bone(nat.ap_model_node_name(model.id, node), rig.bones.length,
                 place[parent] if parent >= 0 else -1,
-                Vec3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2)),
+                vector3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2)),
                 Quat(nat.ap_result(3), nat.ap_result(4), nat.ap_result(5), nat.ap_result(6)),
-                Vec3(nat.ap_result(7), nat.ap_result(8), nat.ap_result(9)))
+                vector3(nat.ap_result(7), nat.ap_result(8), nat.ap_result(9)))
             place[node] = b.index
             var name = b.name if b.name != "" else "node{node}"
             if name in rig.names do
@@ -4435,7 +4437,7 @@ class Rig
             end
             rig.names[name] = b.index
             rig.bones.push(b)
-            if b.parent >= 0 and rig.bones[b.parent].tip == Vec3(0, 0, 0) do
+            if b.parent >= 0 and rig.bones[b.parent].tip == vector3() do
                 rig.bones[b.parent].tip = b.rest_position
             end
         end
@@ -4468,8 +4470,8 @@ end
 # wind, and slides over what it touches. Pin points to hold it up (pin_top, or a Rig's cape).
 #
 #     var flag = ap.Cloth(16, 10, 2, 1.2)
-#     flag.wind = ap.Vec3(6, 0, 1)
-#     flag.place(ap.transform(pole_top, ap.Vec3(0, 0, -90)))  # hangs sideways from the pole
+#     flag.wind = <vector3 6 0 1>
+#     flag.place(ap.transform(pole_top, <vector3 0 0 -90>))  # hangs sideways from the pole
 #     flag.pin_column(0)
 #     ...
 #     flag.update()
@@ -4480,9 +4482,9 @@ class Cloth
     readonly int rows
     readonly double width
     readonly double height
-    Vec3 gravity = Vec3(0, -9.8, 0)
+    vector3 gravity = <vector3 0 -9.8 0>
     # Wind, in units a second, and how gusty it is (0 steady, 1 very).
-    Vec3 wind = Vec3(0, 0, 0)
+    vector3 wind = vector3()
     double turbulence = 0.3
     # How much of its motion it loses each step (0 to 1).
     double damping = 0.01
@@ -4523,7 +4525,7 @@ class Cloth
     end
     # Holds a point (column, row) at a place in the world until unpinned; pinning again each
     # frame moves it there smoothly.
-    function pin(int column, int row, Vec3 at)
+    function pin(int column, int row, vector3 at)
         nat.ap_cloth_pin(this.id, row * this.columns + column, at.x, at.y, at.z)
     end
     function unpin(int column, int row)
@@ -4541,18 +4543,18 @@ class Cloth
             this.pin(column, r, this.point(column, r))
         end
     end
-    function point(int column, int row) returns Vec3
+    function point(int column, int row) returns vector3
         nat.ap_cloth_point(this.id, row * this.columns + column)
-        return Vec3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
+        return vector3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
     end
     # Things it stays out of: set them each frame (they move), after clear_colliders().
     function clear_colliders()
         nat.ap_cloth_clear_colliders(this.id)
     end
-    function sphere(Vec3 center, double radius)
+    function sphere(vector3 center, double radius)
         nat.ap_cloth_sphere(this.id, center.x, center.y, center.z, radius)
     end
-    function capsule(Vec3 from, Vec3 to, double radius)
+    function capsule(vector3 from, vector3 to, double radius)
         nat.ap_cloth_capsule(this.id, from.x, from.y, from.z, to.x, to.y, to.z, radius)
     end
     # A floor it lies on (the ground's height).
@@ -4597,12 +4599,12 @@ class Track
     double[] times = []
     # Turns in degrees around x, y, z; moves in units from the rest position; scales as
     # multiples.
-    Vec3[] values = []
+    vector3[] values = []
     Quat[] turns = []
     int[] eases = []
 
     # Sets the key at `time` (replacing one there).
-    function key(double time, Vec3 value, int ease = EASE_SMOOTH)
+    function key(double time, vector3 value, int ease = EASE_SMOOTH)
         var turn = euler(value)
         for i, t in this.times do
             if math.abs(t - time) < 1e-6 do
@@ -4681,9 +4683,9 @@ class Track
         var gap = length - this.times[n - 1] + this.times[0]
         return [j, gap]
     end
-    # Vec3 value at `time`: through the keys on a Hermite spline (EASE_SMOOTH) or eased
+    # vector3 value at `time`: through the keys on a Hermite spline (EASE_SMOOTH) or eased
     # between them.
-    function value_at(double time, double length, bool loop) returns Vec3
+    function value_at(double time, double length, bool loop) returns vector3
         var (i, j, s, gap) = this.span(time, length, loop)
         if i == j do
             return this.values[i]
@@ -4696,8 +4698,8 @@ class Track
         var p2 = this.values[j]
         var (h, gh) = this.beside(i, -1, length, loop)
         var (k, gk) = this.beside(j, 1, length, loop)
-        var m1 = Vec3(0, 0, 0)
-        var m2 = Vec3(0, 0, 0)
+        var m1 = vector3()
+        var m2 = vector3()
         if h >= 0 and gh > 1e-9 do
             m1 = ((p1 - this.values[h]) / gh + (p2 - p1) / gap) * (0.5 * gap)
         end
@@ -4723,23 +4725,23 @@ class Track
         end
         var (h, gh) = this.beside(i, -1, length, loop)
         var (k, gk) = this.beside(j, 1, length, loop)
-        var a = Vec4(q1.x, q1.y, q1.z, q1.w)
-        var b = Vec4(q2.x, q2.y, q2.z, q2.w)
-        var m1 = Vec4(0, 0, 0, 0)
-        var m2 = Vec4(0, 0, 0, 0)
+        var a = vector4(q1.x, q1.y, q1.z, q1.w)
+        var b = vector4(q2.x, q2.y, q2.z, q2.w)
+        var m1 = vector4()
+        var m2 = vector4()
         if h >= 0 and gh > 1e-9 do
             var q0 = this.turns[h]
             if q0.dot(q1) < 0 do
                 q0 = -q0
             end
-            m1 = ((a - Vec4(q0.x, q0.y, q0.z, q0.w)) / gh + (b - a) / gap) * (0.5 * gap)
+            m1 = ((a - vector4(q0.x, q0.y, q0.z, q0.w)) / gh + (b - a) / gap) * (0.5 * gap)
         end
         if k >= 0 and gk > 1e-9 do
             var q3 = this.turns[k]
             if q3.dot(q2) < 0 do
                 q3 = -q3
             end
-            m2 = ((b - a) / gap + (Vec4(q3.x, q3.y, q3.z, q3.w) - b) / gk) * (0.5 * gap)
+            m2 = ((b - a) / gap + (vector4(q3.x, q3.y, q3.z, q3.w) - b) / gk) * (0.5 * gap)
         end
         var s2 = s * s
         var s3 = s2 * s
@@ -4751,7 +4753,7 @@ end
 private function ease_kind(int kind, double s) returns double
     return ease(kind, s)
 end
-private function hermite(Vec3 p1, Vec3 m1, Vec3 p2, Vec3 m2, double s) returns Vec3
+private function hermite(vector3 p1, vector3 m1, vector3 p2, vector3 m2, double s) returns vector3
     var s2 = s * s
     var s3 = s2 * s
     return p1 * (2 * s3 - 3 * s2 + 1) + m1 * (s3 - 2 * s2 + s) + p2 * (-2 * s3 + 3 * s2) +
@@ -4765,8 +4767,8 @@ end
 # the animator example, baked from a model's animation (Clip.from_model), or mirrored.
 #
 #     var wave = ap.Clip("wave", 1.2)
-#     wave.pose(0.0, {"upper_arm_r": ap.Vec3(-10, 0, -150), "lower_arm_r": ap.Vec3(0, 0, -20)})
-#     wave.pose(0.6, {"upper_arm_r": ap.Vec3(-10, 0, -150), "lower_arm_r": ap.Vec3(0, 0, 25)})
+#     wave.pose(0.0, {"upper_arm_r": <vector3 -10 0 -150>, "lower_arm_r": <vector3 0 0 -20>})
+#     wave.pose(0.6, {"upper_arm_r": <vector3 -10 0 -150>, "lower_arm_r": <vector3 0 0 25>})
 #     wave.event(0.3, "whoosh")
 class Clip
     string name
@@ -4792,19 +4794,19 @@ class Clip
         return t
     end
     # A turn key: `degrees` around x, y, z from the bone's rest pose, at `time` seconds.
-    function key(string bone, double time, Vec3 degrees, int ease = EASE_SMOOTH)
+    function key(string bone, double time, vector3 degrees, int ease = EASE_SMOOTH)
         this.track(bone, TRACK_TURN).key(time, degrees, ease)
     end
     # A move key: the bone `offset` from its rest position.
-    function move(string bone, double time, Vec3 offset, int ease = EASE_SMOOTH)
+    function move(string bone, double time, vector3 offset, int ease = EASE_SMOOTH)
         this.track(bone, TRACK_MOVE).key(time, offset, ease)
     end
     # A scale key: the bone (and what hangs from it) `size` times as large: squash and stretch.
-    function grow(string bone, double time, Vec3 size, int ease = EASE_SMOOTH)
+    function grow(string bone, double time, vector3 size, int ease = EASE_SMOOTH)
         this.track(bone, TRACK_SCALE).key(time, size, ease)
     end
     # Many keys at once: a whole pose at a moment.
-    function pose(double time, map<string, Vec3> turns, map<string, Vec3> moves = {},
+    function pose(double time, map<string, vector3> turns, map<string, vector3> moves = {},
             int ease = EASE_SMOOTH)
         for bone, degrees in turns do
             this.key(bone, time, degrees, ease)
@@ -4861,21 +4863,21 @@ class Clip
         return found
     end
     # The turn (degrees) or move a bone has at a time, as the clip plays it.
-    function turn_of(string bone, double time) returns Vec3
+    function turn_of(string bone, double time) returns vector3
         for t in this.tracks do
             if t.bone == bone and t.kind == TRACK_TURN do
                 return euler_of(t.turn_at(this.wrap(time), this.length, this.loop))
             end
         end
-        return Vec3(0, 0, 0)
+        return vector3()
     end
-    function move_of(string bone, double time) returns Vec3
+    function move_of(string bone, double time) returns vector3
         for t in this.tracks do
             if t.bone == bone and t.kind == TRACK_MOVE do
                 return t.value_at(this.wrap(time), this.length, this.loop)
             end
         end
-        return Vec3(0, 0, 0)
+        return vector3()
     end
     # A time inside the clip: wrapped when it loops, held at the end when not.
     function wrap(double time) returns double
@@ -4969,9 +4971,9 @@ class Clip
             for i, time in track.times do
                 var v = track.values[i]
                 if track.kind == TRACK_TURN do
-                    v = Vec3(v.x, -v.y, -v.z)
+                    v = vector3(v.x, -v.y, -v.z)
                 else if track.kind == TRACK_MOVE do
-                    v = Vec3(-v.x, v.y, v.z)
+                    v = vector3(-v.x, v.y, v.z)
                 end
                 t.key(copy.wrap(time + shift), v, track.eases[i])
             end
@@ -5025,7 +5027,7 @@ class Clip
                 end
                 var b = rig.bones[i]
                 nat.ap_model_node_local(model.id, node)
-                var position = Vec3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
+                var position = vector3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
                 var turn = Quat(nat.ap_result(3), nat.ap_result(4), nat.ap_result(5), nat.ap_result(6))
                 var relative = (b.rest_turn.inverted() * turn).normalized()
                 var degrees = euler_of(relative)
@@ -5152,7 +5154,7 @@ private function parse_clips(string text, string path) returns Clip[]
                     if json.length(key) > 4 do
                         ease = ease_named(json.as_string(key[4]))
                     end
-                    var v = Vec3(json.as_double(key[1]), json.as_double(key[2]), json.as_double(key[3]))
+                    var v = vector3(json.as_double(key[1]), json.as_double(key[2]), json.as_double(key[3]))
                     var time = json.as_double(key[0])
                     if kind == TRACK_TURN do
                         clip.key(bone, time, v, ease)
@@ -5224,23 +5226,23 @@ function humanoid(double height = 1.8, Color skin = Color(232, 182, 148),
         Color shoes = Color(84, 56, 40), Color hair = Color(70, 44, 30)) returns Rig
     var k = height / 1.8
     var rig = Rig()
-    rig.bone("hips", "", Vec3(0, 0.98, 0) * k)
-    rig.bone("spine", "hips", Vec3(0, 0.1, 0) * k)
-    rig.bone("chest", "spine", Vec3(0, 0.18, 0) * k)
-    rig.bone("neck", "chest", Vec3(0, 0.25, 0) * k)
-    rig.bone("head", "neck", Vec3(0, 0.08, 0) * k)
-    rig.find("head").tip = Vec3(0, 0.26, 0) * k
+    rig.bone("hips", "", <vector3 0 0.98 0> * k)
+    rig.bone("spine", "hips", <vector3 0 0.1 0> * k)
+    rig.bone("chest", "spine", <vector3 0 0.18 0> * k)
+    rig.bone("neck", "chest", <vector3 0 0.25 0> * k)
+    rig.bone("head", "neck", <vector3 0 0.08 0> * k)
+    rig.find("head").tip = <vector3 0 0.26 0> * k
     for side in ["_l", "_r"] do
         var x = 1.0 if side == "_l" else -1.0
-        rig.bone("shoulder" + side, "chest", Vec3(0.07 * x, 0.2, 0) * k)
-        rig.bone("upper_arm" + side, "shoulder" + side, Vec3(0.12 * x, 0, 0) * k)
-        rig.bone("lower_arm" + side, "upper_arm" + side, Vec3(0, -0.29, 0) * k)
-        rig.bone("hand" + side, "lower_arm" + side, Vec3(0, -0.26, 0) * k)
-        rig.find("hand" + side).tip = Vec3(0, -0.14, 0) * k
-        rig.bone("thigh" + side, "hips", Vec3(0.1 * x, -0.06, 0) * k)
-        rig.bone("shin" + side, "thigh" + side, Vec3(0, -0.42, 0) * k)
-        rig.bone("foot" + side, "shin" + side, Vec3(0, -0.42, 0) * k)
-        rig.find("foot" + side).tip = Vec3(0, -0.06, 0.16) * k
+        rig.bone("shoulder" + side, "chest", vector3(0.07 * x, 0.2, 0) * k)
+        rig.bone("upper_arm" + side, "shoulder" + side, vector3(0.12 * x, 0, 0) * k)
+        rig.bone("lower_arm" + side, "upper_arm" + side, <vector3 0 -0.29 0> * k)
+        rig.bone("hand" + side, "lower_arm" + side, <vector3 0 -0.26 0> * k)
+        rig.find("hand" + side).tip = <vector3 0 -0.14 0> * k
+        rig.bone("thigh" + side, "hips", vector3(0.1 * x, -0.06, 0) * k)
+        rig.bone("shin" + side, "thigh" + side, <vector3 0 -0.42 0> * k)
+        rig.bone("foot" + side, "shin" + side, <vector3 0 -0.42 0> * k)
+        rig.find("foot" + side).tip = <vector3 0 -0.06 0.16> * k
     end
     var skin_m = Material(skin, 0, 0.6)
     var shirt_m = Material(shirt, 0, 0.75)
@@ -5249,27 +5251,27 @@ function humanoid(double height = 1.8, Color skin = Color(232, 182, 148),
     var hair_m = Material(hair, 0, 0.7)
     var eye_m = Material(Color(30, 26, 30), 0, 0.15)
     var ball = sphere(0.5, 16, 24)
-    var size = function(double x, double y, double z) => Vec3(x, y, z) * k
-    rig.part("hips", ball, pants_m, size(0, 0.0, 0), Vec3(0, 0, 0), size(0.34, 0.24, 0.22))
-    rig.part("spine", ball, shirt_m, size(0, 0.1, 0), Vec3(0, 0, 0), size(0.3, 0.28, 0.2))
-    rig.part("chest", ball, shirt_m, size(0, 0.11, 0), Vec3(0, 0, 0), size(0.4, 0.36, 0.24))
-    rig.part("neck", limb(0.12 * k, 0.05 * k, 0.05 * k), skin_m, Vec3(0, 0, 0), Vec3(180, 0, 0))
-    rig.part("head", ball, skin_m, size(0, 0.12, 0.01), Vec3(0, 0, 0), size(0.21, 0.25, 0.23))
-    rig.part("head", ball, hair_m, size(0, 0.16, -0.015), Vec3(-12, 0, 0), size(0.225, 0.22, 0.235),
+    var size = function(double x, double y, double z) => vector3(x, y, z) * k
+    rig.part("hips", ball, pants_m, size(0, 0.0, 0), vector3(), size(0.34, 0.24, 0.22))
+    rig.part("spine", ball, shirt_m, size(0, 0.1, 0), vector3(), size(0.3, 0.28, 0.2))
+    rig.part("chest", ball, shirt_m, size(0, 0.11, 0), vector3(), size(0.4, 0.36, 0.24))
+    rig.part("neck", limb(0.12 * k, 0.05 * k, 0.05 * k), skin_m, vector3(), <vector3 180 0 0>)
+    rig.part("head", ball, skin_m, size(0, 0.12, 0.01), vector3(), size(0.21, 0.25, 0.23))
+    rig.part("head", ball, hair_m, size(0, 0.16, -0.015), <vector3 -12 0 0>, size(0.225, 0.22, 0.235),
         WHITE, "hair")
     for side in ["_l", "_r"] do
         var x = 1.0 if side == "_l" else -1.0
-        rig.part("head", ball, eye_m, size(0.045 * x, 0.12, 0.11), Vec3(0, 0, 0), size(0.03, 0.04, 0.02))
-        rig.part("upper_arm" + side, ball, shirt_m, Vec3(0, 0, 0), Vec3(0, 0, 0), size(0.12, 0.12, 0.12))
+        rig.part("head", ball, eye_m, size(0.045 * x, 0.12, 0.11), vector3(), size(0.03, 0.04, 0.02))
+        rig.part("upper_arm" + side, ball, shirt_m, vector3(), vector3(), size(0.12, 0.12, 0.12))
         rig.part("upper_arm" + side, limb(0.29 * k, 0.055 * k, 0.045 * k), shirt_m)
         rig.part("lower_arm" + side, limb(0.26 * k, 0.045 * k, 0.034 * k), skin_m)
-        rig.part("hand" + side, ball, skin_m, size(0, -0.05, 0.005), Vec3(0, 0, 0), size(0.06, 0.11, 0.08))
+        rig.part("hand" + side, ball, skin_m, size(0, -0.05, 0.005), vector3(), size(0.06, 0.11, 0.08))
         rig.part("thigh" + side, limb(0.42 * k, 0.085 * k, 0.062 * k), pants_m)
         rig.part("shin" + side, limb(0.42 * k, 0.062 * k, 0.046 * k), pants_m)
-        rig.part("foot" + side, ball, shoes_m, size(0, -0.04, 0.045), Vec3(0, 0, 0), size(0.11, 0.09, 0.26))
-        rig.collider("thigh" + side, 0.085 * k, Vec3(0, 0, 0), size(0, -0.42, 0))
-        rig.collider("shin" + side, 0.065 * k, Vec3(0, 0, 0), size(0, -0.42, 0))
-        rig.collider("upper_arm" + side, 0.06 * k, Vec3(0, 0, 0), size(0, -0.29, 0))
+        rig.part("foot" + side, ball, shoes_m, size(0, -0.04, 0.045), vector3(), size(0.11, 0.09, 0.26))
+        rig.collider("thigh" + side, 0.085 * k, vector3(), size(0, -0.42, 0))
+        rig.collider("shin" + side, 0.065 * k, vector3(), size(0, -0.42, 0))
+        rig.collider("upper_arm" + side, 0.06 * k, vector3(), size(0, -0.29, 0))
     end
     rig.collider("hips", 0.17 * k, size(0, -0.02, 0), size(0, 0.2, 0))
     rig.collider("chest", 0.19 * k, size(0, -0.05, -0.01), size(0, 0.16, -0.01))
@@ -5281,7 +5283,7 @@ private function key_rows(Clip clip, string bone, double[][] rows, int kind = TR
         int ease = EASE_SMOOTH)
     for r in rows do
         var t = clip.wrap(r[0] * clip.length) if r[0] < 1 or not clip.loop else r[0] * clip.length
-        var v = Vec3(r[1], r[2], r[3])
+        var v = vector3(r[1], r[2], r[3])
         if kind == TRACK_TURN do
             clip.key(bone, t, v, ease)
         else if kind == TRACK_MOVE do
@@ -5890,13 +5892,13 @@ class Sound
     # the ear on its side, quieter and muffled behind, full volume within `near` and fading
     # with distance beyond it, silent from `far` on (0: never silent). Stereo files are mixed
     # to mono first. move_voice moves it.
-    function play_at(Vec3 position, double volume = 1, double pitch = 1, double near = 1,
+    function play_at(vector3 position, double volume = 1, double pitch = 1, double near = 1,
             double far = 0) returns int
         return nat.ap_sound_play_at(this.id, position.x, position.y, position.z, volume, pitch,
             false, near, far)
     end
     # The same, over and over until its voice is stopped (a fire, a heartbeat, an engine).
-    function loop_at(Vec3 position, double volume = 1, double pitch = 1, double near = 1,
+    function loop_at(vector3 position, double volume = 1, double pitch = 1, double near = 1,
             double far = 0) returns int
         return nat.ap_sound_play_at(this.id, position.x, position.y, position.z, volume, pitch,
             true, near, far)
@@ -5958,7 +5960,7 @@ function stop(int voice)
 end
 # Where sounds in space are heard from, and which way the listener faces (y is up). Call it
 # every frame with the player's head or the camera; sounds playing follow at once.
-function listener(Vec3 position, Vec3 forward)
+function listener(vector3 position, vector3 forward)
     nat.ap_listener(position.x, position.y, position.z, forward.x, forward.y, forward.z)
 end
 # Hears from a camera: its position, facing where it looks.
@@ -5966,14 +5968,14 @@ function listen_from(Camera3D camera)
     listener(camera.position, camera.target - camera.position)
 end
 # Moves a voice playing in space (a sound that travels with what makes it).
-function move_voice(int voice, Vec3 position)
+function move_voice(int voice, vector3 position)
     nat.ap_voice_move(voice, position.x, position.y, position.z)
 end
 # How a voice in space is heard now: x the left ear's gain, y the right's, z how muffled it
 # is (0 in front of the listener, 1 straight behind). For tests and for showing sounds.
-function ears(int voice) returns Vec3
+function ears(int voice) returns vector3
     nat.ap_voice_ears(voice)
-    return Vec3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
+    return vector3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
 end
 function stop_all()
     nat.ap_stop_all()
@@ -6042,37 +6044,37 @@ function chance(double probability) returns bool
     return math.random() < probability
 end
 # A random point inside a rectangle.
-function random_in(Rect area) returns Vec2
-    return Vec2(area.x + math.random() * area.w, area.y + math.random() * area.h)
+function random_in(Rect area) returns vector2
+    return vector2(area.x + math.random() * area.w, area.y + math.random() * area.h)
 end
 # A random direction of length 1.
-function random_direction() returns Vec2
-    return Vec2.from_angle(math.random() * 360)
+function random_direction() returns vector2
+    return vector2.from_angle(math.random() * 360)
 end
-function circles_overlap(Vec2 a, double radius_a, Vec2 b, double radius_b) returns bool
+function circles_overlap(vector2 a, double radius_a, vector2 b, double radius_b) returns bool
     var reach = radius_a + radius_b
     return (a - b).length_squared() < reach * reach
 end
-function circle_overlaps_rect(Vec2 center, double radius, Rect area) returns bool
-    var nearest = Vec2(math.clamp(center.x, area.x, area.x + area.w),
+function circle_overlaps_rect(vector2 center, double radius, Rect area) returns bool
+    var nearest = vector2(math.clamp(center.x, area.x, area.x + area.w),
         math.clamp(center.y, area.y, area.y + area.h))
     return (center - nearest).length_squared() < radius * radius
 end
 # Whether two boxes in space overlap, each given by its low and high corners.
-function boxes_overlap(Vec3 low_a, Vec3 high_a, Vec3 low_b, Vec3 high_b) returns bool
+function boxes_overlap(vector3 low_a, vector3 high_a, vector3 low_b, vector3 high_b) returns bool
     return low_a.x < high_b.x and low_b.x < high_a.x and low_a.y < high_b.y and
         low_b.y < high_a.y and low_a.z < high_b.z and low_b.z < high_a.z
 end
 # Whether `point` is within a cone from `origin` along `forward`, `degrees` wide in all
 # (the full angle: 90 is 45 either side). `flat` compares directions along the ground only,
 # ignoring height, as "facing a sound" usually means.
-function in_cone(Vec3 origin, Vec3 forward, Vec3 point, double degrees,
+function in_cone(vector3 origin, vector3 forward, vector3 point, double degrees,
         bool flat = true) returns bool
     var to = point - origin
     var look = forward
     if flat do
-        to = Vec3(to.x, 0, to.z)
-        look = Vec3(look.x, 0, look.z)
+        to = vector3(to.x, 0, to.z)
+        look = vector3(look.x, 0, look.z)
     end
     if to.length() < 0.000001 do
         return true
@@ -6083,7 +6085,7 @@ function in_cone(Vec3 origin, Vec3 forward, Vec3 point, double degrees,
     var cosine = to.normalized().dot(look.normalized())
     return cosine >= math.cos(math.clamp(degrees, 0.0, 360.0) / 2 * math.PI / 180)
 end
-function spheres_overlap(Vec3 a, double radius_a, Vec3 b, double radius_b) returns bool
+function spheres_overlap(vector3 a, double radius_a, vector3 b, double radius_b) returns bool
     var reach = radius_a + radius_b
     return (a - b).length_squared() < reach * reach
 end
@@ -6118,7 +6120,7 @@ end
 #
 #     var run = aperture.Animation(sheet, 32, 32, [0, 1, 2, 3], 10)
 #     run.update()
-#     run.draw(Vec2(100, 100))
+#     run.draw(<vector2 100 100>)
 class Animation
     Texture sheet
     int cell_w
@@ -6150,7 +6152,7 @@ class Animation
         return this.frames[index]
     end
     # Draws the current frame centered on a point; `flip` mirrors it left to right.
-    function draw(Vec2 position, double scale = 1, bool flip = false, double rotation = 0,
+    function draw(vector2 position, double scale = 1, bool flip = false, double rotation = 0,
             Color tint = WHITE)
         var source = this.sheet.cell(this.current(), this.cell_w, this.cell_h)
         if flip do
@@ -6158,7 +6160,7 @@ class Animation
         end
         var w = double(this.cell_w) * scale
         var h = double(this.cell_h) * scale
-        sprite_part(this.sheet, source, Rect(position.x, position.y, w, h), Vec2(w / 2, h / 2),
+        sprite_part(this.sheet, source, Rect(position.x, position.y, w, h), vector2(w / 2, h / 2),
             rotation, tint)
     end
 end
@@ -6195,7 +6197,7 @@ class Tilemap
         end
     end
     # The tile under a world position.
-    function at(Vec2 position) returns int
+    function at(vector2 position) returns int
         return this.get(int(math.floor(position.x / this.tile_size)),
             int(math.floor(position.y / this.tile_size)))
     end
@@ -6221,7 +6223,7 @@ class Tilemap
     end
     # Moves a rectangle by `motion`, stopping at tiles: first across, then down, so it slides
     # along walls. Returns where it ends up.
-    function slide(Rect body, Vec2 motion) returns Rect
+    function slide(Rect body, vector2 motion) returns Rect
         var moved = body
         var across = Rect(moved.x + motion.x, moved.y, moved.w, moved.h)
         if not this.blocked(across) do
@@ -6260,8 +6262,8 @@ end
 
 # One particle of a Particles emitter.
 struct Particle
-    Vec2 position
-    Vec2 velocity
+    vector2 position
+    vector2 velocity
     double age = 0
     double life = 1
     double size = 4
@@ -6280,18 +6282,18 @@ class Particles
     double speed = 160
     double life = 0.7
     double size = 5
-    Vec2 gravity = Vec2(0, 0)
+    vector2 gravity = vector2()
     int limit = 2000
 
     # Emits `count` particles from a point in every direction, or within `spread` degrees
     # of `direction`.
-    function burst(Vec2 position, int count, double direction = 0, double spread = 360)
+    function burst(vector2 position, int count, double direction = 0, double spread = 360)
         for i in 0..<count do
             if this.items.length >= this.limit do
                 return
             end
             var angle = direction + (math.random() - 0.5) * spread
-            var velocity = Vec2.from_angle(angle) * (this.speed * (0.4 + math.random() * 0.6))
+            var velocity = vector2.from_angle(angle) * (this.speed * (0.4 + math.random() * 0.6))
             this.items.push(Particle(position, velocity, 0, this.life * (0.5 + math.random() * 0.5),
                 this.size * (0.6 + math.random() * 0.4)))
         end

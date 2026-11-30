@@ -37,8 +37,8 @@ private function near(double a, double b, double tolerance = 0.02) returns bool
 end
 # A wall facing the camera 4 units away, filling the view.
 private function draw_wall(ap.Material? material = null, ap.Color tint = ap.RED)
-    ap.begin_3d(ap.Camera3D(ap.Vec3(0, 0, 4), ap.Vec3(0, 0, 0)))
-    ap.draw_at(ap.cube(20, 20, 0.1), ap.transform(ap.Vec3(0, 0, 0)), material, tint)
+    ap.begin_3d(ap.Camera3D(<vector3 0 0 4>, vector3()))
+    ap.draw_at(ap.cube(20, 20, 0.1), ap.transform(vector3()), material, tint)
     ap.end_3d()
 end
 # A pass writing what the helpers say about the middle of the scene into a 1x1 buffer.
@@ -104,11 +104,11 @@ end
 
 function test_marks_beside_each_other
     ap.capture(true)
-    ap.begin_3d(ap.Camera3D(ap.Vec3(0, 0, 4), ap.Vec3(0, 0, 0)))
+    ap.begin_3d(ap.Camera3D(<vector3 0 0 4>, vector3()))
     ap.mark(3)
-    ap.draw(ap.cube(2, 4, 0.1), ap.Vec3(-1, 0, 0))
+    ap.draw(ap.cube(2, 4, 0.1), <vector3 -1 0 0>)
     ap.mark(4)
-    ap.draw(ap.cube(2, 4, 0.1), ap.Vec3(1, 0, 0))
+    ap.draw(ap.cube(2, 4, 0.1), <vector3 1 0 0>)
     ap.mark(0)
     ap.end_3d()
     testing.assert_equal(probe("vec4(float(mark_at(vec2(0.3, 0.5))))")[0], 3.0)
@@ -136,7 +136,7 @@ function test_passes_chain_through_buffers
     var a = ap.Buffer(8, 8)
     var b = ap.Buffer(8, 8)
     var fill = ap.Pass("uniform vec3 u_value; vec4 pass(vec2 uv) { return vec4(u_value, 1.0); }")
-    fill.set_vec3("u_value", ap.Vec3(0.2, 0.4, 0.6))
+    fill.set_vec3("u_value", <vector3 0.2 0.4 0.6>)
     fill.run(a)
     var twice = ap.Pass("vec4 pass(vec2 uv) { return texture(u_input0, uv) * 2.0; }")
     twice.input(0, a)
@@ -172,7 +172,7 @@ function test_passes_refuse_mistakes
     p.input(0, a)
     testing.expect_error(NativeError, function() => p.run(a))
     testing.expect_error(NativeError, function() => ap.Pass("vec4 pass(vec2 uv) { return nope; }"))
-    ap.begin_3d(ap.Camera3D(ap.Vec3(0, 0, 4), ap.Vec3(0, 0, 0)))
+    ap.begin_3d(ap.Camera3D(<vector3 0 0 4>, vector3()))
     testing.expect_error(NativeError, function() => p.run())
     ap.end_3d()
 end
@@ -202,8 +202,8 @@ function test_previous_camera
         ap.draw_to(canvas)
     end
     # The camera moved right by 1: the middle of the wall was left of the middle before.
-    ap.begin_3d(ap.Camera3D(ap.Vec3(1, 0, 4), ap.Vec3(1, 0, 0)))
-    ap.draw_at(ap.cube(20, 20, 0.1), ap.transform(ap.Vec3(0, 0, 0)), null, ap.RED)
+    ap.begin_3d(ap.Camera3D(<vector3 1 0 4>, <vector3 1 0 0>))
+    ap.draw_at(ap.cube(20, 20, 0.1), ap.transform(vector3()), null, ap.RED)
     ap.end_3d()
     var prev = probe("vec4(previous_uv(vec2(0.5)), 0.0, 1.0)")
     testing.assert(prev[0] > 0.6)

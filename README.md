@@ -34,8 +34,9 @@ flywheel game.fw                # or: flywheel --build game.fw -O3 -o game
 
 ## Requirements
 
-- Flywheel 2.26 (beta-26) or newer: Aperture uses structs, native handles, `// flywheel:`
-  build directives, the built-in `vecmath` module, and the `hot` module.
+- Flywheel 2.32 (beta-32) or newer: Aperture uses structs, native handles, `// flywheel:`
+  build directives, the built-in `vector2`/`vector3`/`vector4` types and `vecmath` module, `.=`,
+  and the `hot` module.
 - SDL 3.2 or newer with its development files, found through `pkg-config sdl3` (Arch:
   `sdl3`; Debian/Ubuntu: `libsdl3-dev`; Fedora: `SDL3-devel`). Images (PNG, JPEG, BMP, TGA)
   load with any of them; PNG screenshots need SDL 3.4 (older versions save BMP).
@@ -103,18 +104,22 @@ Both count down in ticks (per frame in a game that does not use ticks). The shak
 depends only on the tick count, so replays shake the same way.
 ## Values
 
-`Vec2`, `Vec3`, `Color`, `Rect`, `Camera2D`, `Camera3D`, and `Ray` are structs: they are
+`vector2`, `vector3`, `Color`, `Rect`, `Camera2D`, `Camera3D`, and `Ray` are structs: they are
 copied like numbers and cost nothing to create, so `position + velocity * dt` in a loop over
 ten thousand things allocates nothing, and an array of them is one contiguous block.
 
-`Vec2`, `Vec3`, `Vec4`, `Mat4`, and `Quat` are Flywheel's built-in
-[vecmath](https://github.com/pmorphia/flywheel/blob/main/stdlib/README.md#vecmath) types,
-re-exported: `ap.Vec2` and `vecmath.Vec2` are the same type, so vectors from other libraries
-that use vecmath pass straight in.
+Points and directions are Flywheel's built-in `vector2`, `vector3`, and `vector4`, which every
+program has without an import, so vectors from other libraries pass straight in. Write them
+as calls or as markup: `vector3(1, 2.5, z)`, `<vector3 1 2.5 0>`, `<vector3 y=1>`. `Mat4` and
+`Quat` are Flywheel's [vecmath](https://github.com/pmorphia/flywheel/blob/main/stdlib/README.md#vecmath)
+types, re-exported as `ap.Mat4` and `ap.Quat`.
 
-- `Vec2(x, y)`, `Vec3(x, y, z)`: `+ - * /`, unary `-`, `==`, `length`, `normalized`, `dot`,
-  `cross`, `distance`, `lerp`, `scaled`; `Vec2` also has `angle`, `rotated`, `toward`,
-  `limited`, and `Vec2.from_angle(degrees)`.
+- `vector2`, `vector3`, `vector4`: `+ - * /`, unary `-`, `==`, `length`, `normalized`, `dot`,
+  `distance`, `lerp`, `scaled`, `min`, `max`, `clamp`; `vector2` and `vector3` also have
+  `toward`, `limited`, `reflected`, and `angle_to`; `vector3` has `cross`; `vector2` has
+  `angle`, `rotated`, `cross` (a number), and `vector2.from_angle(degrees)`. Moves like
+  `up(n)`, `right(n)`, `forward(n)` return a moved copy, and `v .= normalized()` updates `v`
+  itself. In 2D, y points down, so `up()` (+y) moves down the screen and angles turn clockwise.
 - `Color(r, g, b, a = 255)`: `fade(opacity)`, `lerp`, `brightness`, `packed`. `hex("#ff8800")`
   and `hsv(hue, saturation, value)` make colors; `WHITE`, `BLACK`, `RED`, `ORANGE`, `YELLOW`,
   `GREEN`, `LIME`, `CYAN`, `BLUE`, `NAVY`, `PURPLE`, `PINK`, `BROWN`, `SKY`, `GRAY`,
@@ -131,7 +136,7 @@ Whole numbers can be written without `.0` wherever a number is expected: `ap.rec
 |---|---|
 | `key_down(key)`, `key_pressed(key)`, `key_released(key)` | held; went down this frame; went up this frame. Keys are `KEY_A` … `KEY_Z`, `KEY_0` … `KEY_9`, `KEY_SPACE`, `KEY_ENTER`, `KEY_ESCAPE`, `KEY_LEFT`, `KEY_F1`, … |
 | `any_key()`, `key_named("Space")`, `key_name(key)`, `typed()` | any key pressed; keys by name; text typed this frame |
-| `mouse()`, `mouse_delta()`, `wheel()` | position, motion, and scrolling as `Vec2` |
+| `mouse()`, `mouse_delta()`, `wheel()` | position, motion, and scrolling as `vector2` |
 | `mouse_down(button = MOUSE_LEFT)`, `mouse_pressed`, `mouse_released` | buttons |
 | `pad_connected(pad = 0)`, `pad_axis(axis)`, `pad_stick(right = false)`, `pad_down(button)`, `pad_pressed(button)`, `pad_rumble(low, high, seconds)` | gamepads: `PAD_SOUTH`, `PAD_START`, `AXIS_LEFT_X`, … |
 | `steer()` | the direction from arrow keys, WASD, the d-pad, or the left stick, at most 1 long |
@@ -248,14 +253,14 @@ and `end_3d()`; 2D drawing after it lands on top, for the HUD.
 
 ```flywheel
 var crate = ap.cube(1, 1, 1)
-var camera = ap.Camera3D(ap.Vec3(4, 3, 6), ap.Vec3(0, 0.5, 0))
-ap.sun(ap.Vec3(-0.5, -1, -0.3))
+var camera = ap.Camera3D(<vector3 4 3 6>, <vector3 0 0.5 0>)
+ap.sun(<vector3 -0.5 -1 -0.3>)
 
 while ap.frame() do
     ap.clear(ap.SKY)
     ap.begin_3d(camera)
     ap.grid(10, 1)
-    ap.draw(crate, ap.Vec3(0, 0.5, 0), ap.ORANGE, ap.Vec3(0, ap.time() * 45, 0))
+    ap.draw(crate, <vector3 0 0.5 0>, ap.ORANGE, vector3(0, ap.time() * 45, 0))
     ap.end_3d()
     ap.text("{int(ap.fps())} fps", 10, 10)
 end
@@ -293,9 +298,9 @@ while ap.frame() do
     hero.play("Walk", ap.time())           # pose it as the clip is that far in
     hero.blend("Run", ap.time(), speed)    # and mix another in (0 to 1)
     ap.begin_3d(camera)
-    ap.draw_model(hero, position, ap.WHITE, ap.Vec3(0, heading, 0))
+    ap.draw_model(hero, position, ap.WHITE, vector3(0, heading, 0))
     var hand = hero.node_transform("hand_r")
-    ap.draw(sword, position + hand.transform_point(ap.Vec3(0, 0, 0)))
+    ap.draw(sword, position + hand.transform_point(vector3()))
     ap.end_3d()
 end
 ```
@@ -327,7 +332,7 @@ and texture, `metallic` 0 to 1, `roughness` 0 to 1, and optional maps.
 var gold = ap.Material(ap.hex("#ffc850"), 1, 0.3)            # color, metallic, roughness
 var bricks = ap.Material(ap.WHITE, 0, 0.85, ap.load_texture("bricks.jpg"))
 bricks.normal_map(ap.load_texture("bricks_normal.png"))
-ap.draw_material(ap.cube(), bricks, ap.Vec3(0, 0.5, 0))
+ap.draw_material(ap.cube(), bricks, <vector3 0 0.5 0>)
 ```
 
 | | |
@@ -354,7 +359,7 @@ while ap.frame() do
     ap.clear(ap.SKY)
     ap.scene_3d(camera, function()
         if not ap.casting_shadows() do      # the ground casts none
-            ap.draw(ground, ap.Vec3(0, 0, 0))
+            ap.draw(ground, vector3())
         end
         ap.draw_model(hero, position)
     end, 20)
@@ -425,7 +430,7 @@ var outline = ap.Pass("uniform vec3 u_ink; vec4 pass(vec2 uv) { " +
     "vec3 c = texture(u_scene, uv).rgb; c = pow(c / (c + 1.0), vec3(1.0 / 2.2)); " +
     "bool edge = mark_at(uv) != mark_at(uv + vec2(u_texel.x, 0.0)); " +
     "return vec4(edge ? u_ink : c, 1.0); }")
-outline.set_vec3("u_ink", ap.Vec3(1, 0.8, 0))
+outline.set_vec3("u_ink", <vector3 1 0.8 0>)
 
 while ap.frame() do
     ap.begin_3d(camera)
@@ -477,9 +482,9 @@ from a glTF model's nodes instead, so the same tools pose imported characters
 var hero = ap.humanoid(1.8)
 var moves = ap.humanoid_moves()
 var cape = ap.Cloth(10, 14, 0.5, 0.9)
-hero.cape(cape, "chest", ap.Vec3(0.18, 0.18, -0.12), ap.Vec3(-0.18, 0.18, -0.12))
-hero.bone("tail_1", "head", ap.Vec3(0, 0.2, -0.12))      # a ponytail
-hero.bone("tail_2", "tail_1", ap.Vec3(0, -0.1, 0))
+hero.cape(cape, "chest", <vector3 0.18 0.18 -0.12>, <vector3 -0.18 0.18 -0.12>)
+hero.bone("tail_1", "head", <vector3 0 0.2 -0.12>)      # a ponytail
+hero.bone("tail_2", "tail_1", <vector3 0 -0.1 0>)
 hero.dangle(["tail_1", "tail_2"], 0.15)
 
 var anim = ap.Animator(hero)
@@ -536,14 +541,14 @@ through it.
 var level = ap.World()
 var chapel = ap.load_model("chapel.glb")
 level.add_model(chapel)                                       # every triangle, as drawn
-level.add_box(ap.Vec3(-20, -1, -20), ap.Vec3(20, 0, 20))      # a floor
-var door = level.add_box(ap.Vec3(2, 0, -0.1), ap.Vec3(3, 2.2, 0.1))
+level.add_box(<vector3 -20 -1 -20>, <vector3 20 0 20>)      # a floor
+var door = level.add_box(<vector3 2 0 -0.1>, <vector3 3 2.2 0.1>)
 
-var player = ap.Body(ap.Vec3(0, 0, 0))                        # feet at the origin
+var player = ap.Body(vector3())                        # feet at the origin
 while ap.frame() do
     while ap.tick(60) do
         var wish = ...                                        # from input, along the ground
-        player.velocity = ap.Vec3(wish.x * 6, player.velocity.y, wish.z * 6)
+        player.velocity = vector3(wish.x * 6, player.velocity.y, wish.z * 6)
         if player.grounded and jumped do
             player.velocity.y = 7
         end
@@ -557,7 +562,7 @@ end
 |---|---|
 | `add_box(low, high, group)`, `add_cube(center, size, rotation, group)` | boxes along the axes, or turned |
 | `add_mesh(mesh, position, rotation, size, group)`, `add_model(model, position, rotation, size, group)` | triangles placed as `draw` and `draw_model` place them (a model in its current pose) |
-| `add_triangles(points, group)` | three `Vec3` per triangle |
+| `add_triangles(points, group)` | three `vector3` per triangle |
 | `group()`, `enable(group, on)`, `remove(group)`, `clear()`, `triangles()` | each add makes a group unless given one; switch a group off (an open door) or take it out |
 | `raycast(ray, reach)` | a `Hit`: `found`, `distance`, `point`, `normal` (facing the ray), `group` |
 | `sees(from, to)`, `overlaps(center, radius)` | line of sight; whether a sphere touches anything |
@@ -587,12 +592,12 @@ up stairs and ramps, onto platforms, under and over bridges. Building one takes 
 milliseconds for a large level; a path takes well under a millisecond.
 
 ```flywheel
-var nav = ap.NavGrid(level, ap.Vec3(-30, -1, -30), ap.Vec3(30, 10, 30))   # the level's box
+var nav = ap.NavGrid(level, <vector3 -30 -1 -30>, <vector3 30 10 30>)   # the level's box
 var follow = ap.PathFollower(nav)
 
 while ap.frame() do
     var way = follow.direction(enemy.position, player.position)   # re-plans as the player moves
-    enemy.velocity = ap.Vec3(way.x * 3.5, enemy.velocity.y, way.z * 3.5)
+    enemy.velocity = vector3(way.x * 3.5, enemy.velocity.y, way.z * 3.5)
     enemy.update(level)
 end
 ```
@@ -650,7 +655,7 @@ apart, full volume within `near` and falling off with distance beyond it, and si
 
 ```flywheel
 var step = ap.load_sound("footstep.ogg")
-var fire = ap.load_sound("fire.ogg").loop_at(ap.Vec3(4, 0, -2), 0.8, 1, 2, 40)   # volume, pitch, near, far
+var fire = ap.load_sound("fire.ogg").loop_at(<vector3 4 0 -2>, 0.8, 1, 2, 40)   # volume, pitch, near, far
 while ap.frame() do
     ap.listen_from(camera)                     # or ap.listener(head, facing)
     ap.move_voice(fire, torch.position)        # it follows what makes it

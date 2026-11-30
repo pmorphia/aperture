@@ -47,30 +47,30 @@ var stone = ap.Material(ap.Color(176, 164, 146), 0, 0.85)
 var dark_stone = ap.Material(ap.Color(120, 112, 104), 0, 0.9)
 var wood = ap.Material(ap.Color(128, 88, 56), 0, 0.7)
 var grass = ap.Material(ap.Color(98, 132, 72), 0, 0.95)
-ap.Vec3[] lows = []
-ap.Vec3[] highs = []
+vector3[] lows = []
+vector3[] highs = []
 ap.Material[] looks = []
-function block(ap.Vec3 low, ap.Vec3 high, ap.Material look)
+function block(vector3 low, vector3 high, ap.Material look)
     lows.push(low)
     highs.push(high)
     looks.push(look)
     level.add_box(low, high)
 end
-block(ap.Vec3(-30, -1, -30), ap.Vec3(30, 0, 30), grass)
-block(ap.Vec3(-9, 0, -9), ap.Vec3(9, 0.06, 9), dark_stone)            # the paving
+block(<vector3 -30 -1 -30>, <vector3 30 0 30>, grass)
+block(<vector3 -9 0 -9>, <vector3 9 0.06 9>, dark_stone)            # the paving
 for i in 0..<8 do                                                     # stairs to a terrace
     var step = double(i)
-    block(ap.Vec3(-3, 0, -5 - step * 0.45), ap.Vec3(3, 0.18 * (step + 1), -5.45 - step * 0.45), stone)
+    block(vector3(-3, 0, -5 - step * 0.45), vector3(3, 0.18 * (step + 1), -5.45 - step * 0.45), stone)
 end
-block(ap.Vec3(-9, 0, -14), ap.Vec3(9, 1.44, -8.6), stone)              # the terrace
-block(ap.Vec3(-9, 1.44, -14), ap.Vec3(-8.4, 3.2, -8.6), stone)          # its low walls
-block(ap.Vec3(8.4, 1.44, -14), ap.Vec3(9, 3.2, -8.6), stone)
+block(<vector3 -9 0 -14>, <vector3 9 1.44 -8.6>, stone)              # the terrace
+block(<vector3 -9 1.44 -14>, <vector3 -8.4 3.2 -8.6>, stone)          # its low walls
+block(<vector3 8.4 1.44 -14>, <vector3 9 3.2 -8.6>, stone)
 for x in [-6.0, -2.0, 2.0, 6.0] do                                    # pillars
-    block(ap.Vec3(x - 0.35, 0, 5.65), ap.Vec3(x + 0.35, 4.5, 6.35), stone)
+    block(vector3(x - 0.35, 0, 5.65), vector3(x + 0.35, 4.5, 6.35), stone)
 end
-block(ap.Vec3(-6.4, 4.5, 5.6), ap.Vec3(6.4, 5.1, 6.4), stone)           # the lintel they hold
-for c in [ap.Vec3(5.5, 0, -1.5), ap.Vec3(6.4, 0, -0.8), ap.Vec3(5.9, 0.8, -1.2)] do   # crates
-    block(c, c + ap.Vec3(0.8, 0.8, 0.8), wood)
+block(<vector3 -6.4 4.5 5.6>, <vector3 6.4 5.1 6.4>, stone)           # the lintel they hold
+for c in [<vector3 5.5 0 -1.5>, <vector3 6.4 0 -0.8>, <vector3 5.9 0.8 -1.2>] do   # crates
+    block(c, c + <vector3 0.8 0.8 0.8>, wood)
 end
 var orb_material = ap.Material(ap.Color(30, 30, 40), 0, 0.3)
 orb_material.glow(ap.Color(120, 200, 255), 8)
@@ -84,9 +84,9 @@ var banner_blue = ap.Material(ap.Color(28, 60, 140), 0, 0.85)
 ap.Cloth[] banners = []
 for i, x in [-4.0, 0.0, 4.0] do
     var banner = ap.Cloth(8, 12, 1.1, 2.4)
-    banner.place(ap.Mat4.translation(ap.Vec3(x, 4.45, 6.45)))
+    banner.place(ap.Mat4.translation(vector3(x, 4.45, 6.45)))
     banner.pin_top()
-    banner.wind = ap.Vec3(0.4, 0, 2.2)
+    banner.wind = <vector3 0.4 0 2.2>
     banner.turbulence = 0.8
     banner.material = banner_red if i % 2 == 0 else banner_blue
     banner.drape_over(level)
@@ -98,11 +98,11 @@ var hero = ap.humanoid(1.8, ap.Color(236, 190, 156), ap.Color(70, 84, 120), ap.C
     ap.Color(96, 62, 42), ap.Color(150, 84, 40))
 # A ponytail: four bones off the back of the head that dangle and swing.
 var hair = ap.Material(ap.Color(150, 84, 40), 0, 0.7)
-hero.bone("tail_1", "head", ap.Vec3(0, 0.22, -0.12), ap.Vec3(55, 0, 0))
-hero.bone("tail_2", "tail_1", ap.Vec3(0, -0.09, 0))
-hero.bone("tail_3", "tail_2", ap.Vec3(0, -0.09, 0))
-hero.bone("tail_4", "tail_3", ap.Vec3(0, -0.08, 0))
-hero.find("tail_4").tip = ap.Vec3(0, -0.07, 0)
+hero.bone("tail_1", "head", <vector3 0 0.22 -0.12>, <vector3 55 0 0>)
+hero.bone("tail_2", "tail_1", <vector3 0 -0.09 0>)
+hero.bone("tail_3", "tail_2", <vector3 0 -0.09 0>)
+hero.bone("tail_4", "tail_3", <vector3 0 -0.08 0>)
+hero.find("tail_4").tip = <vector3 0 -0.07 0>
 hero.part("tail_1", ap.limb(0.1, 0.045, 0.04), hair)
 hero.part("tail_2", ap.limb(0.1, 0.04, 0.035), hair)
 hero.part("tail_3", ap.limb(0.09, 0.035, 0.028), hair)
@@ -114,7 +114,7 @@ cape.material = ap.Material(ap.Color(140, 24, 30), 0, 0.8)
 cape.drag = 0.35
 cape.bend = 0.25
 cape.thickness = 0.03
-hero.cape(cape, "chest", ap.Vec3(0.17, 0.24, -0.1), ap.Vec3(-0.17, 0.24, -0.1))
+hero.cape(cape, "chest", <vector3 0.17 0.24 -0.1>, <vector3 -0.17 0.24 -0.1>)
 
 var moves = ap.humanoid_moves()
 var anim = ap.Animator(hero)
@@ -133,7 +133,7 @@ anim.on("step_r", function()
     footsteps += 1
 end)
 
-var body = ap.Body(ap.Vec3(0, 0, 3))
+var body = ap.Body(<vector3 0 0 3>)
 var heading = 180.0
 var turn_rate = ap.Spring(0, 2.5, 0.8)
 var lean = ap.Spring(0, 3, 0.7)
@@ -148,7 +148,7 @@ var air_time = 0.0
 var yaw = 200.0
 var pitch = 16.0
 var distance = 5.5
-var follow = ap.Spring3(body.position + ap.Vec3(0, 1.3, 0), 3, 1)
+var follow = ap.Spring3(body.position + <vector3 0 1.3 0>, 3, 1)
 
 var slow = false
 var show_bones = false
@@ -157,8 +157,8 @@ var ik = true
 var effects_on = true
 var orb_angle = 0.0
 
-function ground_below(ap.Vec3 point) returns double?
-    var hit = level.raycast(ap.Ray(point + ap.Vec3(0, 0.6, 0), ap.Vec3(0, -1, 0)), 1.4)
+function ground_below(vector3 point) returns double?
+    var hit = level.raycast(ap.Ray(point + <vector3 0 0.6 0>, <vector3 0 -1 0>), 1.4)
     if hit.found do
         return hit.point.y
     end
@@ -211,7 +211,7 @@ while ap.frame() do
     distance = math.clamp(distance - ap.wheel().y * 0.4, 2.5, 12.0)
 
     # Movement relative to the camera.
-    var input = ap.Vec2(0, 0)
+    var input = vector2()
     if ap.key_down(ap.KEY_W) do
         input.y -= 1
     end
@@ -230,15 +230,15 @@ while ap.frame() do
     end
     var running = ap.key_down(ap.KEY_LEFT_SHIFT) or ap.pad_down(ap.PAD_RIGHT_SHOULDER)
     var y = yaw * math.PI / 180
-    var forward = ap.Vec3(-math.sin(y), 0, -math.cos(y))
-    var right = ap.Vec3(math.cos(y), 0, -math.sin(y))
+    var forward = vector3(-math.sin(y), 0, -math.cos(y))
+    var right = vector3(math.cos(y), 0, -math.sin(y))
     var wish = right * input.x - forward * input.y
     if autopilot do
         # A loop around the courtyard, running some of the way, the camera drifting around.
         var a = ap.time() * 0.22
-        var waypoint = ap.Vec3(math.cos(a) * 4.5, 0, math.sin(a) * 3.2 + 0.5)
+        var waypoint = vector3(math.cos(a) * 4.5, 0, math.sin(a) * 3.2 + 0.5)
         wish = waypoint - body.position
-        wish = ap.Vec3(wish.x, 0, wish.z).limited(1)
+        wish = vector3(wish.x, 0, wish.z).limited(1)
         running = math.sin(ap.time() * 0.3) > 0.4
         yaw = 200 + math.sin(ap.time() * 0.1) * 40
     end
@@ -259,8 +259,8 @@ while ap.frame() do
     var tilt = lean.update(math.clamp(-rate * speed * 0.012, -14.0, 14.0), dt)
 
     var h = heading * math.PI / 180
-    var facing = ap.Vec3(math.sin(h), 0, math.cos(h))
-    body.velocity = ap.Vec3(facing.x * speed, body.velocity.y, facing.z * speed)
+    var facing = vector3(math.sin(h), 0, math.cos(h))
+    body.velocity = vector3(facing.x * speed, body.velocity.y, facing.z * speed)
     if (ap.key_pressed(ap.KEY_SPACE) or ap.pad_pressed(ap.PAD_SOUTH)) and body.grounded do
         body.velocity.y = 6.2
         anim.play("jump", 0.08, true)
@@ -310,10 +310,10 @@ while ap.frame() do
 
     # Procedural touches over the animation.
     hero.place(body.position, heading)
-    hero.turn("spine", ap.Vec3(math.min(speed, 4.2) * 1.5, 0, tilt * 0.4))
-    hero.turn("hips", ap.Vec3(0, 0, tilt * 0.6))
+    hero.turn("spine", vector3(math.min(speed, 4.2) * 1.5, 0, tilt * 0.4))
+    hero.turn("hips", vector3(0, 0, tilt * 0.6))
     orb_angle += dt * 0.6
-    var orb = ap.Vec3(math.cos(orb_angle) * 4, 2.2 + math.sin(orb_angle * 2.3) * 0.6,
+    var orb = vector3(math.cos(orb_angle) * 4, 2.2 + math.sin(orb_angle * 2.3) * 0.6,
         math.sin(orb_angle) * 4 - 1)
     if ik do
         # Feet on the ground: the animation steps on flat ground, so find how much higher or
@@ -323,7 +323,7 @@ while ap.frame() do
         double[] offsets = [0, 0]
         for i, side in ["_l", "_r"] do
             var ankle = hero.position("foot" + side)
-            var ground = ground_below(ap.Vec3(ankle.x, body.position.y, ankle.z))
+            var ground = ground_below(vector3(ankle.x, body.position.y, ankle.z))
             if ground != null do
                 offsets[i] = (ground - body.position.y) * stand
             end
@@ -331,30 +331,30 @@ while ap.frame() do
         var left = foot_left.update(offsets[0], dt)
         var right_offset = foot_right.update(offsets[1], dt)
         var lowest = drop.update(math.min(math.min(left, right_offset), 0.0), dt)
-        hero.shift("hips", ap.Vec3(0, lowest, 0))
+        hero.shift("hips", vector3(0, lowest, 0))
         for i, side in ["_l", "_r"] do
             var offset = left if i == 0 else right_offset
             if math.abs(offset - lowest) > 0.002 do
                 var ankle = hero.position("foot" + side)
                 var knee = hero.position("shin" + side) + facing * 0.5
                 hero.reach("thigh" + side, "shin" + side, "foot" + side,
-                    ankle + ap.Vec3(0, offset - lowest, 0), knee)
+                    ankle + vector3(0, offset - lowest, 0), knee)
             end
         end
         # Watch the orb: the head most, the neck and chest a little.
         var look = 1 - math.clamp(speed / 5, 0.0, 0.6)
-        hero.look_at(["chest", "neck", "head"], orb, look, ap.Vec3(0, 0, 1), 75)
+        hero.look_at(["chest", "neck", "head"], orb, look, <vector3 0 0 1>, 75)
     end
     if physics do
         hero.simulate(dt)
         for banner in banners do
-            banner.wind = ap.Vec3(0.4 + math.sin(ap.time() * 0.7) * 0.6, 0, 2.2)
+            banner.wind = vector3(0.4 + math.sin(ap.time() * 0.7) * 0.6, 0, 2.2)
             banner.update(dt)
         end
     end
 
     # The camera follows on a spring and keeps out of walls.
-    var target = follow.update(body.position + ap.Vec3(0, 1.3, 0), dt)
+    var target = follow.update(body.position + <vector3 0 1.3 0>, dt)
     var view = ap.orbit(target, yaw, pitch, distance)
     var clear = level.sweep(target, view.position, 0.25)
     if clear < 1 do
@@ -364,7 +364,7 @@ while ap.frame() do
     var night = sky.hours > 19.5 or sky.hours < 5.5
     for i, x in [-6.0, 6.0] do
         if night do
-            ap.light(i, ap.Vec3(x, 2.6, 5.3), ap.Color(255, 160, 80), 9)
+            ap.light(i, vector3(x, 2.6, 5.3), ap.Color(255, 160, 80), 9)
         else do
             ap.light_off(i)
         end
@@ -375,11 +375,11 @@ while ap.frame() do
     ap.scene_3d(view, function()
         for i, low in lows do
             var high = highs[i]
-            ap.draw_material(cube, looks[i], (low + high) * 0.5, ap.Vec3(0, 0, 0), high - low)
+            ap.draw_material(cube, looks[i], (low + high) * 0.5, vector3(), high - low)
         end
         for x in [-6.0, 6.0] do
-            ap.draw_material(cube, torch_material, ap.Vec3(x, 2.6, 5.55), ap.Vec3(0, 0, 0),
-                ap.Vec3(0.12, 0.3, 0.12))
+            ap.draw_material(cube, torch_material, vector3(x, 2.6, 5.55), vector3(),
+                <vector3 0.12 0.3 0.12>)
         end
         for banner in banners do
             banner.draw()

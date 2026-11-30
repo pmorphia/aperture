@@ -97,53 +97,53 @@ const int BOUNCY = 2
 
 # An island: a box whose top face is centered on `base`, moving `swing` away and back.
 class Platform
-    ap.Vec3 base
-    ap.Vec3 size
+    vector3 base
+    vector3 size
     int kind = SOLID
-    ap.Vec3 swing = ap.Vec3(0, 0, 0)
+    vector3 swing = vector3()
     double speed = 1
-    ap.Vec3 top = ap.Vec3(0, 0, 0)       # where its top center is this frame
-    ap.Vec3 moved = ap.Vec3(0, 0, 0)     # how far it moved this frame
+    vector3 top = vector3()       # where its top center is this frame
+    vector3 moved = vector3()     # how far it moved this frame
 
     function place(double t)
         var now = this.base + this.swing * math.sin(t * this.speed)
         this.moved = now - this.top
         this.top = now
     end
-    function low() returns ap.Vec3
-        return this.top - ap.Vec3(this.size.x / 2, this.size.y, this.size.z / 2)
+    function low() returns vector3
+        return this.top - vector3(this.size.x / 2, this.size.y, this.size.z / 2)
     end
-    function high() returns ap.Vec3
-        return this.top + ap.Vec3(this.size.x / 2, 0, this.size.z / 2)
+    function high() returns vector3
+        return this.top + vector3(this.size.x / 2, 0, this.size.z / 2)
     end
 end
 
 class Crystal
     int platform
-    ap.Vec3 offset
+    vector3 offset
     bool taken = false
 
-    function position(Platform[] islands) returns ap.Vec3
+    function position(Platform[] islands) returns vector3
         return islands[this.platform].top + this.offset +
-            ap.Vec3(0, math.sin(ap.time() * 2.5 + this.offset.x) * 0.15, 0)
+            vector3(0, math.sin(ap.time() * 2.5 + this.offset.x) * 0.15, 0)
     end
 end
 
 # A spiked ball rolling back and forth across an island.
 class Sentinel
     int platform
-    ap.Vec3 path
+    vector3 path
     double speed
 
-    function position(Platform[] islands) returns ap.Vec3
-        return islands[this.platform].top + ap.Vec3(0, 0.45, 0) +
+    function position(Platform[] islands) returns vector3
+        return islands[this.platform].top + <vector3 0 0.45 0> +
             this.path * math.sin(ap.time() * this.speed)
     end
 end
 
 struct Spark
-    ap.Vec3 position
-    ap.Vec3 velocity
+    vector3 position
+    vector3 velocity
     double life = 0.8    # seconds (a struct holds plain numbers)
     ap.Color color = ap.WHITE
 end
@@ -151,50 +151,50 @@ end
 ap.open("Skyhop", 1280, 720, ap.RESIZABLE + ap.MSAA)
 ap.shadows(true, 2048, 0.7)
 ap.ambient(ap.Color(120, 135, 170))
-ap.sun(ap.Vec3(-0.25, -1, -0.35), ap.Color(255, 245, 225))
+ap.sun(<vector3 -0.25 -1 -0.35>, ap.Color(255, 245, 225))
 var sky = ap.Color(150, 195, 240)
 ap.fog(sky, 30, 75)
 
 # --- The level -----------------------------------------------------------------------------
 
 Platform[] islands = [
-    Platform(ap.Vec3(0, 0, 0), ap.Vec3(8, 2, 8)),                               # 0 start
-    Platform(ap.Vec3(0, 0.8, -7), ap.Vec3(3, 1, 3)),
-    Platform(ap.Vec3(4.5, 1.6, -10), ap.Vec3(3, 1, 3)),
-    Platform(ap.Vec3(9.5, 1.6, -10), ap.Vec3(3, 0.5, 3), MOVING, ap.Vec3(0, 0, 3), 1.2),
-    Platform(ap.Vec3(14.5, 2.4, -12), ap.Vec3(5, 1.5, 5)),                      # 4 sentinel
-    Platform(ap.Vec3(14.5, 2.4, -18.5), ap.Vec3(3, 1, 3), BOUNCY),
-    Platform(ap.Vec3(14.5, 7, -24), ap.Vec3(5, 1.5, 5)),
-    Platform(ap.Vec3(8.5, 7.6, -25.5), ap.Vec3(5, 0.8, 1.6)),                   # 7 bridge
-    Platform(ap.Vec3(2.5, 8.2, -27), ap.Vec3(3, 0.5, 3), MOVING, ap.Vec3(0, 1.6, 0), 1.0),
-    Platform(ap.Vec3(-3.5, 9.6, -27), ap.Vec3(4.5, 1.5, 4.5)),                  # 9 sentinel
-    Platform(ap.Vec3(-8.5, 10.4, -23), ap.Vec3(3, 1, 3)),
-    Platform(ap.Vec3(-11.5, 11.2, -17), ap.Vec3(3, 0.5, 3), MOVING, ap.Vec3(3, 0, 0), 0.9),
-    Platform(ap.Vec3(-12, 12, -10.5), ap.Vec3(4.5, 1.5, 4.5)),                  # 12 sentinel
-    Platform(ap.Vec3(-8, 12.8, -5.5), ap.Vec3(2.5, 1, 2.5)),
-    Platform(ap.Vec3(-2.5, 13.6, -2.5), ap.Vec3(6, 2, 6)),                      # 14 goal
-    Platform(ap.Vec3(-7, 0.6, 4), ap.Vec3(2.5, 1, 2.5)),                        # 15 side trips
-    Platform(ap.Vec3(21, 3.2, -11), ap.Vec3(2.5, 1, 2.5)),
-    Platform(ap.Vec3(5, 0.4, 7.5), ap.Vec3(2.5, 0.5, 2.5), MOVING, ap.Vec3(3, 0, 0), 0.8)
+    Platform(vector3(), <vector3 8 2 8>),                               # 0 start
+    Platform(<vector3 0 0.8 -7>, <vector3 3 1 3>),
+    Platform(<vector3 4.5 1.6 -10>, <vector3 3 1 3>),
+    Platform(<vector3 9.5 1.6 -10>, <vector3 3 0.5 3>, MOVING, <vector3 0 0 3>, 1.2),
+    Platform(<vector3 14.5 2.4 -12>, <vector3 5 1.5 5>),                      # 4 sentinel
+    Platform(<vector3 14.5 2.4 -18.5>, <vector3 3 1 3>, BOUNCY),
+    Platform(<vector3 14.5 7 -24>, <vector3 5 1.5 5>),
+    Platform(<vector3 8.5 7.6 -25.5>, <vector3 5 0.8 1.6>),                   # 7 bridge
+    Platform(<vector3 2.5 8.2 -27>, <vector3 3 0.5 3>, MOVING, <vector3 0 1.6 0>, 1.0),
+    Platform(<vector3 -3.5 9.6 -27>, <vector3 4.5 1.5 4.5>),                  # 9 sentinel
+    Platform(<vector3 -8.5 10.4 -23>, <vector3 3 1 3>),
+    Platform(<vector3 -11.5 11.2 -17>, <vector3 3 0.5 3>, MOVING, <vector3 3 0 0>, 0.9),
+    Platform(<vector3 -12 12 -10.5>, <vector3 4.5 1.5 4.5>),                  # 12 sentinel
+    Platform(<vector3 -8 12.8 -5.5>, <vector3 2.5 1 2.5>),
+    Platform(<vector3 -2.5 13.6 -2.5>, <vector3 6 2 6>),                      # 14 goal
+    Platform(<vector3 -7 0.6 4>, <vector3 2.5 1 2.5>),                        # 15 side trips
+    Platform(<vector3 21 3.2 -11>, <vector3 2.5 1 2.5>),
+    Platform(<vector3 5 0.4 7.5>, <vector3 2.5 0.5 2.5>, MOVING, <vector3 3 0 0>, 0.8)
 ]
 const int GOAL = 14
 
 Crystal[] crystals = [
-    Crystal(1, ap.Vec3(0, 1, 0)), Crystal(3, ap.Vec3(0, 1, 0)), Crystal(4, ap.Vec3(1.5, 1, 1.5)),
-    Crystal(15, ap.Vec3(0, 1, 0)), Crystal(16, ap.Vec3(0, 1, 0)), Crystal(17, ap.Vec3(0, 1, 0)),
-    Crystal(6, ap.Vec3(0, 2.4, 0)), Crystal(7, ap.Vec3(0, 1, 0)), Crystal(8, ap.Vec3(0, 1, 0)),
-    Crystal(9, ap.Vec3(-1.5, 1, 1.5)), Crystal(11, ap.Vec3(0, 1, 0)), Crystal(12, ap.Vec3(1.5, 1, -1.5))
+    Crystal(1, <vector3 0 1 0>), Crystal(3, <vector3 0 1 0>), Crystal(4, <vector3 1.5 1 1.5>),
+    Crystal(15, <vector3 0 1 0>), Crystal(16, <vector3 0 1 0>), Crystal(17, <vector3 0 1 0>),
+    Crystal(6, <vector3 0 2.4 0>), Crystal(7, <vector3 0 1 0>), Crystal(8, <vector3 0 1 0>),
+    Crystal(9, <vector3 -1.5 1 1.5>), Crystal(11, <vector3 0 1 0>), Crystal(12, <vector3 1.5 1 -1.5>)
 ]
 
 Sentinel[] sentinels = [
-    Sentinel(4, ap.Vec3(1.9, 0, 0), 1.6),
-    Sentinel(9, ap.Vec3(0, 0, 1.7), 1.9),
-    Sentinel(12, ap.Vec3(1.7, 0, 1.7), 2.2)
+    Sentinel(4, <vector3 1.9 0 0>, 1.6),
+    Sentinel(9, <vector3 0 0 1.7>, 1.9),
+    Sentinel(12, <vector3 1.7 0 1.7>, 2.2)
 ]
 
 for island in islands do
     island.place(0)
-    island.moved = ap.Vec3(0, 0, 0)
+    island.moved = vector3()
 end
 
 # --- Looks ---------------------------------------------------------------------------------
@@ -225,10 +225,10 @@ beacon_lit.glow(ap.Color(255, 210, 90), 3)
 # A sea of clouds far below, all drawn with one call.
 ap.Mat4[] puffs = []
 while puffs.length < 260 do
-    var place = ap.Vec3(ap.random(-70, 70), ap.random(-16, -13), ap.random(-80, 60))
+    var place = vector3(ap.random(-70, 70), ap.random(-16, -13), ap.random(-80, 60))
     var width = ap.random(3, 8)
-    puffs.push(ap.transform(place, ap.Vec3(0, ap.random(0, 360), 0),
-        ap.Vec3(width, width * 0.35, width * ap.random(0.6, 1))))
+    puffs.push(ap.transform(place, vector3(0, ap.random(0, 360), 0),
+        vector3(width, width * 0.35, width * ap.random(0.6, 1))))
 end
 
 var jump_sound = ap.tone(ap.WAVE_SQUARE, 330, 0.12, 620, 0.15)
@@ -241,8 +241,8 @@ var win_sound = ap.tone(ap.WAVE_SQUARE, 523, 0.9, 1046, 0.3)
 
 # --- The player and the game ---------------------------------------------------------------
 
-var position = ap.Vec3(0, 0, 2)    # the feet
-var velocity = ap.Vec3(0, 0, 0)
+var position = <vector3 0 0 2>    # the feet
+var velocity = vector3()
 float[angle] heading = 180deg      # around y; 0 faces +z
 var standing = -1                  # the island under the feet, or -1 in the air
 float[time] air_time = 0s
@@ -264,11 +264,11 @@ Spark[] sparks = []
 float[angle] yaw = 0deg
 float[angle] pitch = 24deg
 float[length] distance = 9m
-var eye = position + ap.Vec3(0, 1, 0)
+var eye = position + <vector3 0 1 0>
 
 function restart()
-    position = ap.Vec3(0, 0, 2)
-    velocity = ap.Vec3(0, 0, 0)
+    position = <vector3 0 0 2>
+    velocity = vector3()
     heading = 180deg
     hopping = false
     stunned = 0s
@@ -283,33 +283,33 @@ function restart()
     end
 end
 
-function burst(ap.Vec3 at, int count, ap.Color color, float[speed] speed)
+function burst(vector3 at, int count, ap.Color color, float[speed] speed)
     for i in 0..<count do
-        var direction = ap.Vec3(ap.random(-1, 1), ap.random(-0.3, 1), ap.random(-1, 1)).normalized()
+        var direction = vector3(ap.random(-1, 1), ap.random(-0.3, 1), ap.random(-1, 1)).normalized()
         sparks.push(Spark(at, direction * (meters_per_second(speed) * ap.random(0.4, 1)), ap.random(0.5, 0.9), color))
     end
 end
 
 # Whether the player is touching the beacon on top of the goal island.
 function at_beacon() returns bool
-    return ap.spheres_overlap(position + ap.Vec3(0, 0.5, 0), 0.5, islands[GOAL].top + ap.Vec3(0, 1.1, 0), 0.9)
+    return ap.spheres_overlap(position + <vector3 0 0.5 0>, 0.5, islands[GOAL].top + <vector3 0 1.1 0>, 0.9)
 end
 
 # Back to the last solid island stood on.
 function respawn()
     falls += 1
     fall_sound.play(0.5)
-    position = islands[checkpoint].top + ap.Vec3(0, 0.5, 0)
-    velocity = ap.Vec3(0, 0, 0)
+    position = islands[checkpoint].top + <vector3 0 0.5 0>
+    velocity = vector3()
     standing = -1
-    burst(position + ap.Vec3(0, 0.5, 0), 24, ap.WHITE, 4mps)
+    burst(position + <vector3 0 0.5 0>, 24, ap.WHITE, 4mps)
 end
 
 function overlapping(int index) returns bool
     var island = islands[index]
     var half = meters(HALF_WIDTH)
-    var low = position - ap.Vec3(half, 0, half)
-    var high = position + ap.Vec3(half, meters(HEIGHT), half)
+    var low = position - vector3(half, 0, half)
+    var high = position + vector3(half, meters(HEIGHT), half)
     return ap.boxes_overlap(low, high, island.low(), island.high())
 end
 
@@ -318,11 +318,11 @@ function slide(int axis, float[length] amount)
     var step = meters(amount)
     var half = meters(HALF_WIDTH) + 0.001
     if axis == 0 do
-        position = position + ap.Vec3(step, 0, 0)
+        position = position + vector3(step, 0, 0)
     else if axis == 1 do
-        position = position + ap.Vec3(0, step, 0)
+        position = position + vector3(0, step, 0)
     else do
-        position = position + ap.Vec3(0, 0, step)
+        position = position + vector3(0, 0, step)
     end
     for i in 0..<islands.length do
         if not overlapping(i) do
@@ -331,15 +331,15 @@ function slide(int axis, float[length] amount)
         var island = islands[i]
         if axis == 0 do
             var x = island.low().x - half if position.x < island.top.x else island.high().x + half
-            position = ap.Vec3(x, position.y, position.z)
-            velocity = ap.Vec3(0, velocity.y, velocity.z)
+            position = vector3(x, position.y, position.z)
+            velocity = vector3(0, velocity.y, velocity.z)
         else if axis == 2 do
             var z = island.low().z - half if position.z < island.top.z else island.high().z + half
-            position = ap.Vec3(position.x, position.y, z)
-            velocity = ap.Vec3(velocity.x, velocity.y, 0)
+            position = vector3(position.x, position.y, z)
+            velocity = vector3(velocity.x, velocity.y, 0)
         else if amount <= 0m or position.y > island.top.y - 0.3 do
             # Landed on top.
-            position = ap.Vec3(position.x, island.top.y, position.z)
+            position = vector3(position.x, island.top.y, position.z)
             if standing < 0 and velocity.y < -meters_per_second(HARD_LANDING) do
                 squash = math.min(-velocity.y * 0.025, 0.35)
                 burst(position, 8, ap.Color(235, 230, 215), 2mps)
@@ -347,22 +347,22 @@ function slide(int axis, float[length] amount)
             standing = i
             hopping = false
             if island.kind == BOUNCY do
-                velocity = ap.Vec3(velocity.x, meters_per_second(BOUNCE_SPEED), velocity.z)
+                velocity = vector3(velocity.x, meters_per_second(BOUNCE_SPEED), velocity.z)
                 standing = -1
                 hopping = false
                 squash = 0.4
                 bounce_sound.play(0.5)
                 burst(position, 16, ap.PINK, 5mps)
             else do
-                velocity = ap.Vec3(velocity.x, 0, velocity.z)
+                velocity = vector3(velocity.x, 0, velocity.z)
                 if island.kind == SOLID do
                     checkpoint = i
                 end
             end
         else do
             # Bumped a head on the underside.
-            position = ap.Vec3(position.x, island.low().y - meters(HEIGHT) - 0.001, position.z)
-            velocity = ap.Vec3(velocity.x, 0, velocity.z)
+            position = vector3(position.x, island.low().y - meters(HEIGHT) - 0.001, position.z)
+            velocity = vector3(velocity.x, 0, velocity.z)
         end
     end
 end
@@ -402,13 +402,13 @@ function update(float[time] dt)
 
     # Running, relative to where the camera looks.
     var a = radians(yaw)
-    var forward = ap.Vec3(-math.sin(a), 0, -math.cos(a))
-    var right = ap.Vec3(math.cos(a), 0, -math.sin(a))
+    var forward = vector3(-math.sin(a), 0, -math.cos(a))
+    var right = vector3(math.cos(a), 0, -math.sin(a))
     var input = ap.steer()
     var want = (right * input.x - forward * input.y) * meters_per_second(RUN_SPEED)
     var grip = 14.0 if standing >= 0 else 5.0
-    var flat = ap.Vec3(velocity.x, 0, velocity.z).lerp(want, catch_up(grip, dt))
-    velocity = ap.Vec3(flat.x, velocity.y, flat.z)
+    var flat = vector3(velocity.x, 0, velocity.z).lerp(want, catch_up(grip, dt))
+    velocity = vector3(flat.x, velocity.y, flat.z)
     if input.length() > 0.1 do
         var target = math.atan2(want.x, want.z) * 1rad
         heading += wrapped(target - heading) * catch_up(12, dt)
@@ -424,7 +424,7 @@ function update(float[time] dt)
         jump_wait = BUFFER
     end
     if jump_wait > 0s and air_time < COYOTE and velocity.y <= 0.01 do
-        velocity = ap.Vec3(velocity.x, meters_per_second(JUMP_SPEED), velocity.z)
+        velocity = vector3(velocity.x, meters_per_second(JUMP_SPEED), velocity.z)
         jump_wait = 0s
         air_time = COYOTE
         standing = -1
@@ -433,10 +433,10 @@ function update(float[time] dt)
     end
     var holding = ap.key_down(ap.KEY_SPACE) or ap.pad_down(ap.PAD_SOUTH)
     if not holding and hopping and velocity.y > 0 do
-        velocity = ap.Vec3(velocity.x, velocity.y - meters_per_second(GRAVITY * dt * 1.5), velocity.z)   # short hop
+        velocity .= down(meters_per_second(GRAVITY * dt * 1.5))   # short hop
     end
     var falling = math.max(velocity.y - meters_per_second(GRAVITY * dt), -meters_per_second(FASTEST_FALL))
-    velocity = ap.Vec3(velocity.x, falling, velocity.z)
+    velocity = vector3(velocity.x, falling, velocity.z)
 
     # Moving, one axis at a time so walls stop one direction and not the others.
     slide(0, velocity.x * 1mps * dt)
@@ -450,13 +450,13 @@ function update(float[time] dt)
     squash = math.max(squash - seconds(dt) * 2.5, 0.0)
 
     # Hazards knock the player away.
-    var middle = position + ap.Vec3(0, 0.5, 0)
+    var middle = position + <vector3 0 0.5 0>
     stunned = larger(stunned - dt, 0s)
     for sentinel in sentinels do
         var at = sentinel.position(islands)
         if stunned <= 0s and ap.spheres_overlap(middle, 0.4, at, 0.5) do
-            var away = ap.Vec3(middle.x - at.x, 0, middle.z - at.z).normalized()
-            velocity = away * meters_per_second(KNOCKBACK) + ap.Vec3(0, meters_per_second(KNOCK_UP), 0)
+            var away = vector3(middle.x - at.x, 0, middle.z - at.z).normalized()
+            velocity = away * meters_per_second(KNOCKBACK) + vector3(0, meters_per_second(KNOCK_UP), 0)
             standing = -1
             hopping = false
             stunned = STUN
@@ -482,7 +482,7 @@ function update_sparks(float[time] dt)
     for spark in sparks do
         var life = spark.life - step
         if life > 0 do
-            var moving = spark.velocity + ap.Vec3(0, -6 * step, 0)
+            var moving = spark.velocity + vector3(0, -6 * step, 0)
             alive.push(Spark(spark.position + moving * step, moving, life, spark.color))
         end
     end
@@ -490,22 +490,22 @@ function update_sparks(float[time] dt)
 end
 
 function draw_player()
-    var lean = ap.Vec3(math.clamp(velocity.y * -1.2, -8.0, 8.0), 0, 0)
-    var running = ap.Vec3(velocity.x, 0, velocity.z).length() / meters_per_second(RUN_SPEED)
+    var lean = vector3(math.clamp(velocity.y * -1.2, -8.0, 8.0), 0, 0)
+    var running = vector3(velocity.x, 0, velocity.z).length() / meters_per_second(RUN_SPEED)
     var swing = math.sin(stride * math.PI) * 0.18 * running if standing >= 0 else 0.1
     ap.push_3d()
     ap.translate_3d(position)
-    ap.rotate_3d(degrees(heading), ap.Vec3(0, 1, 0))
-    ap.rotate_3d(lean.x, ap.Vec3(1, 0, 0))
-    ap.scale_3d(ap.Vec3(1 + squash * 0.5, 1 - squash, 1 + squash * 0.5))
-    ap.draw(ball, ap.Vec3(-0.14, 0.1, swing), ap.Color(70, 60, 80), ap.Vec3(0, 0, 0), ap.Vec3(0.26, 0.2, 0.34))
-    ap.draw(ball, ap.Vec3(0.14, 0.1, -swing), ap.Color(70, 60, 80), ap.Vec3(0, 0, 0), ap.Vec3(0.26, 0.2, 0.34))
-    ap.draw(body, ap.Vec3(0, 0.45, 0), ap.Color(255, 140, 40))
-    ap.draw(ball, ap.Vec3(0, 0.72, 0), ap.Color(255, 140, 40), ap.Vec3(0, 0, 0), ap.Vec3(0.6, 0.3, 0.6))
-    ap.draw(ball, ap.Vec3(0, 0.92, 0), ap.Color(255, 220, 180), ap.Vec3(0, 0, 0), ap.Vec3(0.5, 0.46, 0.5))
+    ap.rotate_3d(degrees(heading), <vector3 0 1 0>)
+    ap.rotate_3d(lean.x, <vector3 1 0 0>)
+    ap.scale_3d(vector3(1 + squash * 0.5, 1 - squash, 1 + squash * 0.5))
+    ap.draw(ball, vector3(-0.14, 0.1, swing), ap.Color(70, 60, 80), vector3(), <vector3 0.26 0.2 0.34>)
+    ap.draw(ball, vector3(0.14, 0.1, -swing), ap.Color(70, 60, 80), vector3(), <vector3 0.26 0.2 0.34>)
+    ap.draw(body, <vector3 0 0.45 0>, ap.Color(255, 140, 40))
+    ap.draw(ball, <vector3 0 0.72 0>, ap.Color(255, 140, 40), vector3(), <vector3 0.6 0.3 0.6>)
+    ap.draw(ball, <vector3 0 0.92 0>, ap.Color(255, 220, 180), vector3(), <vector3 0.5 0.46 0.5>)
     if not ap.casting_shadows() do
-        ap.draw(ball, ap.Vec3(-0.1, 0.96, 0.21), ap.Color(30, 30, 40), ap.Vec3(0, 0, 0), ap.Vec3(0.08, 0.12, 0.06))
-        ap.draw(ball, ap.Vec3(0.1, 0.96, 0.21), ap.Color(30, 30, 40), ap.Vec3(0, 0, 0), ap.Vec3(0.08, 0.12, 0.06))
+        ap.draw(ball, <vector3 -0.1 0.96 0.21>, ap.Color(30, 30, 40), vector3(), <vector3 0.08 0.12 0.06>)
+        ap.draw(ball, <vector3 0.1 0.96 0.21>, ap.Color(30, 30, 40), vector3(), <vector3 0.08 0.12 0.06>)
     end
     ap.pop_3d()
 end
@@ -521,49 +521,49 @@ function draw_world()
         else if island.kind == BOUNCY do
             cover = spring
         end
-        ap.draw_material(box, dirt if island.kind == SOLID else stone, top - ap.Vec3(0, size.y / 2, 0),
-            ap.Vec3(0, 0, 0), size)
-        ap.draw_material(box, cover, top - ap.Vec3(0, 0.12, 0), ap.Vec3(0, 0, 0),
-            ap.Vec3(size.x + 0.1, 0.26, size.z + 0.1))
+        ap.draw_material(box, dirt if island.kind == SOLID else stone, top - vector3(0, size.y / 2, 0),
+            vector3(), size)
+        ap.draw_material(box, cover, top - <vector3 0 0.12 0>, vector3(),
+            vector3(size.x + 0.1, 0.26, size.z + 0.1))
         # Solid islands hang over the clouds on a point of rock.
         if island.kind == SOLID and not shadows do
             var reach = math.min(size.x, size.z) * 0.9
-            ap.draw_material(rock, dirt, top - ap.Vec3(0, size.y + reach * 0.5, 0), ap.Vec3(180, double(i) * 37, 0),
-                ap.Vec3(math.min(size.x, size.z) * 0.9, reach, math.min(size.x, size.z) * 0.9))
+            ap.draw_material(rock, dirt, top - vector3(0, size.y + reach * 0.5, 0), vector3(180, double(i) * 37, 0),
+                vector3(math.min(size.x, size.z) * 0.9, reach, math.min(size.x, size.z) * 0.9))
         end
     end
 
     for crystal in crystals do
         if not crystal.taken do
-            ap.draw_material(gem, shard, crystal.position(islands), ap.Vec3(0, ap.time() * 90, 0),
-                ap.Vec3(1, 1.5, 1))
+            ap.draw_material(gem, shard, crystal.position(islands), vector3(0, ap.time() * 90, 0),
+                <vector3 1 1.5 1>)
         end
     end
 
     for sentinel in sentinels do
         var at = sentinel.position(islands)
         var spin = ap.time() * 200
-        ap.draw_material(ball, danger, at, ap.Vec3(spin, 0, 0), ap.Vec3(0.8, 0.8, 0.8))
+        ap.draw_material(ball, danger, at, vector3(spin, 0, 0), <vector3 0.8 0.8 0.8>)
         ap.push_3d()
         ap.translate_3d(at)
-        ap.rotate_3d(spin, ap.Vec3(1, 0, 0))
+        ap.rotate_3d(spin, <vector3 1 0 0>)
         for k in 0..<6 do
-            var turn = ap.Vec3(90, 0, 0)
+            var turn = <vector3 90 0 0>
             if k == 1 do
-                turn = ap.Vec3(-90, 0, 0)
+                turn = <vector3 -90 0 0>
             else if k == 2 do
-                turn = ap.Vec3(0, 0, 90)
+                turn = <vector3 0 0 90>
             else if k == 3 do
-                turn = ap.Vec3(0, 0, -90)
+                turn = <vector3 0 0 -90>
             else if k == 4 do
-                turn = ap.Vec3(0, 0, 0)
+                turn = vector3()
             else if k == 5 do
-                turn = ap.Vec3(180, 0, 0)
+                turn = <vector3 180 0 0>
             end
             ap.push_3d()
-            ap.rotate_3d(turn.x, ap.Vec3(1, 0, 0))
-            ap.rotate_3d(turn.z, ap.Vec3(0, 0, 1))
-            ap.draw(spike, ap.Vec3(0, 0.45, 0), ap.LIGHT_GRAY)
+            ap.rotate_3d(turn.x, <vector3 1 0 0>)
+            ap.rotate_3d(turn.z, <vector3 0 0 1>)
+            ap.draw(spike, <vector3 0 0.45 0>, ap.LIGHT_GRAY)
             ap.pop_3d()
         end
         ap.pop_3d()
@@ -571,10 +571,10 @@ function draw_world()
 
     # The beacon: dark until every crystal is found.
     var beacon = islands[GOAL].top
-    ap.draw_material(pillar, beacon_lit if lit else beacon_dark, beacon + ap.Vec3(0, 1.1, 0),
-        ap.Vec3(0, ap.time() * (60.0 if lit else 0.0), 0))
-    ap.draw_material(gem, shard if lit else beacon_dark, beacon + ap.Vec3(0, 2.9 + ap.pulse(2) * 0.2, 0),
-        ap.Vec3(0, ap.time() * 120, 0), ap.Vec3(2, 2.6, 2))
+    ap.draw_material(pillar, beacon_lit if lit else beacon_dark, beacon + <vector3 0 1.1 0>,
+        vector3(0, ap.time() * (60.0 if lit else 0.0), 0))
+    ap.draw_material(gem, shard if lit else beacon_dark, beacon + vector3(0, 2.9 + ap.pulse(2) * 0.2, 0),
+        vector3(0, ap.time() * 120, 0), <vector3 2 2.6 2>)
 
     draw_player()
 
@@ -582,8 +582,8 @@ function draw_world()
         ap.draw_many(ball, puffs, cloud)
         ap.lighting(false)
         for spark in sparks do
-            ap.draw(box, spark.position, spark.color.fade(math.min(spark.life * 2, 1.0)), ap.Vec3(0, 0, 0),
-                ap.Vec3(0.09, 0.09, 0.09))
+            ap.draw(box, spark.position, spark.color.fade(math.min(spark.life * 2, 1.0)), vector3(),
+                <vector3 0.09 0.09 0.09>)
         end
         ap.lighting(true)
     end
@@ -606,8 +606,8 @@ function draw_hud()
     for i in 0..<crystals.length do
         var x = 28 + double(i) * 22
         var color = ap.CYAN if i < taken else ap.WHITE.fade(0.25)
-        ap.triangle(ap.Vec2(x, 18), ap.Vec2(x + 8, 30), ap.Vec2(x - 8, 30), color)
-        ap.triangle(ap.Vec2(x - 8, 30), ap.Vec2(x + 8, 30), ap.Vec2(x, 44), color)
+        ap.triangle(vector2(x, 18), vector2(x + 8, 30), vector2(x - 8, 30), color)
+        ap.triangle(vector2(x - 8, 30), vector2(x + 8, 30), vector2(x, 44), color)
     end
     ap.text("{taken} / {crystals.length}", 28 + double(crystals.length) * 22, 24, 20)
     ap.text(stopwatch(clock), w - 130, 20, 24)
@@ -639,7 +639,7 @@ end
 # The last crystal lights the beacon; a restart puts it out again.
 when lit do
     lit_sound.play(0.6)
-    ap.light(0, islands[GOAL].top + ap.Vec3(0, 3, 0), ap.Color(255, 210, 120), 14)
+    ap.light(0, islands[GOAL].top + <vector3 0 3 0>, ap.Color(255, 210, 120), 14)
 else do
     ap.light_off(0)
 end
@@ -655,7 +655,7 @@ end
 when won do
     best = clock if best == 0s else smaller(best, clock)
     win_sound.play(0.5)
-    burst(islands[GOAL].top + ap.Vec3(0, 1.1, 0), 80, ap.YELLOW, 7mps)
+    burst(islands[GOAL].top + <vector3 0 1.1 0>, 80, ap.YELLOW, 7mps)
 end
 
 while ap.frame() do
@@ -673,7 +673,7 @@ while ap.frame() do
     shown_help = larger(shown_help - dt, 0s)
 
     # The camera follows smoothly, a little above the player.
-    eye = eye.lerp(position + ap.Vec3(0, 1.2, 0), catch_up(8, dt))
+    eye .= lerp(position + <vector3 0 1.2 0>, catch_up(8, dt))
     var camera = ap.orbit(eye, degrees(yaw), degrees(pitch), meters(distance))
 
     ap.clear(sky)

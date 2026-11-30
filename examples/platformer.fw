@@ -31,7 +31,7 @@ const string[] LEVEL = [
 ]
 
 struct Ember
-    ap.Vec2 position
+    vector2 position
     bool taken = false
 end
 
@@ -39,13 +39,13 @@ ap.open("Cinder Climb", 1280, 720, ap.RESIZABLE)
 ap.virtual_size(320, 180)
 
 var map = ap.Tilemap(LEVEL[0].length, LEVEL.length, TILE)
-var start = ap.Vec2(0, 0)
-var beacon = ap.Vec2(0, 0)
+var start = vector2()
+var beacon = vector2()
 Ember[] embers = []
 for row, line in LEVEL do
     for column in 0..<line.length do
         var mark = line[column]
-        var spot = ap.Vec2((double(column) + 0.5) * TILE, (double(row) + 0.5) * TILE)
+        var spot = vector2((double(column) + 0.5) * TILE, (double(row) + 0.5) * TILE)
         if mark == '#' do
             map.set(column, row, 1)
         else if mark == '=' do
@@ -74,11 +74,11 @@ dust.speed = 40
 dust.life = 0.35
 dust.size = 3
 var sparks = ap.Particles()
-sparks.gravity = ap.Vec2(0, 300)
+sparks.gravity = <vector2 0 300>
 sparks.speed = 90
 
 var body = ap.Rect(0, 0, 10, 14)
-var velocity = ap.Vec2(0, 0)
+var velocity = vector2()
 var grounded = false
 var coyote = 0.0        # seconds since leaving the ground in which a jump still counts
 var buffered = 0.0      # seconds a jump press is remembered before landing
@@ -86,17 +86,17 @@ var facing = 1.0
 var collected = 0
 var falls = 0
 var finished = false
-var view = ap.Vec2(160, 90)
+var view = <vector2 160 90>
 
 function respawn()
     body = ap.Rect(start.x - 5, start.y - 7, 10, 14)
-    velocity = ap.Vec2(0, 0)
+    velocity = vector2()
 end
 respawn()
 
 # Whether the player's feet or body touch a lava tile.
 function in_lava() returns bool
-    var feet = ap.Vec2(body.x + body.w / 2, body.y + body.h + 1)
+    var feet = vector2(body.x + body.w / 2, body.y + body.h + 1)
     return map.at(feet) == 3 or map.at(body.center()) == 3
 end
 
@@ -112,7 +112,7 @@ end
 function update(double dt)
     var steer = ap.steer().x
     var grip = 14.0 if grounded else 7.0
-    velocity = ap.Vec2(ap.lerp(velocity.x, steer * RUN, math.min(dt * grip, 1.0)),
+    velocity = vector2(ap.lerp(velocity.x, steer * RUN, math.min(dt * grip, 1.0)),
         math.min(velocity.y + GRAVITY * dt, 420.0))
     if steer != 0 do
         facing = 1.0 if steer > 0 else -1.0
@@ -121,15 +121,15 @@ function update(double dt)
     coyote = 0.1 if grounded else math.max(coyote - dt, 0.0)
     buffered = 0.12 if jump_pressed() else math.max(buffered - dt, 0.0)
     if buffered > 0 and coyote > 0 do
-        velocity = ap.Vec2(velocity.x, -JUMP)
+        velocity = vector2(velocity.x, -JUMP)
         buffered = 0
         coyote = 0
         hop.play(0.4)
-        dust.burst(ap.Vec2(body.x + body.w / 2, body.bottom()), 6, 270, 120)
+        dust.burst(vector2(body.x + body.w / 2, body.bottom()), 6, 270, 120)
     end
     # Letting go early cuts the jump short.
     if velocity.y < -90 and not jump_held() do
-        velocity = ap.Vec2(velocity.x, -90)
+        velocity = vector2(velocity.x, -90)
     end
 
     # Lava does not block; ground and platforms do.
@@ -137,15 +137,15 @@ function update(double dt)
     var was_grounded = grounded
     body = solid_slide(body, velocity * dt)
     if body.x == before.x do
-        velocity = ap.Vec2(0, velocity.y)
+        velocity = vector2(0, velocity.y)
     end
     grounded = false
     if body.y == before.y and velocity.y != 0 do
         grounded = velocity.y > 0
-        velocity = ap.Vec2(velocity.x, 0)
+        velocity = vector2(velocity.x, 0)
     end
     if grounded and not was_grounded do
-        dust.burst(ap.Vec2(body.x + body.w / 2, body.bottom()), 5, 270, 160)
+        dust.burst(vector2(body.x + body.w / 2, body.bottom()), 5, 270, 160)
     end
 
     for i in 0..<embers.length do
@@ -172,7 +172,7 @@ function update(double dt)
 end
 
 # Tilemap.slide, but lava tiles let the body through.
-function solid_slide(ap.Rect from, ap.Vec2 motion) returns ap.Rect
+function solid_slide(ap.Rect from, vector2 motion) returns ap.Rect
     var moved = from
     var across = ap.Rect(moved.x + motion.x, moved.y, moved.w, moved.h)
     if not solid(across) do
@@ -205,7 +205,7 @@ function draw()
     # Distant hills scroll slower than the world.
     for i in 0..<9 do
         var x = double(i) * 90 - (view.x * 0.3) % 90
-        ap.triangle(ap.Vec2(x - 70, 180), ap.Vec2(x, 96 + double(i % 3) * 14), ap.Vec2(x + 70, 180),
+        ap.triangle(vector2(x - 70, 180), vector2(x, 96 + double(i % 3) * 14), vector2(x + 70, 180),
             ap.Color(44, 30, 62))
     end
 
@@ -264,9 +264,9 @@ while ap.frame() do
     # The camera eases toward the player and stays inside the level.
     var wide = double(map.columns) * TILE
     var tall = double(map.rows) * TILE
-    var want = ap.Vec2(math.clamp(body.center().x + facing * 24, 160.0, wide - 160),
+    var want = vector2(math.clamp(body.center().x + facing * 24, 160.0, wide - 160),
         math.clamp(body.center().y - 10, 90.0, tall - 90))
-    view = view.lerp(want, math.min(dt * 6, 1.0))
+    view .= lerp(want, math.min(dt * 6, 1.0))
     draw()
 end
 ap.close()

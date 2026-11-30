@@ -88,15 +88,15 @@ ap.Mat4[] trunks = []
 ap.Mat4[] crowns = []
 ap.Color[] shades = []
 while trunks.length < 1500 do
-    var place = ap.Vec3(ap.random(-29, 29), 0, ap.random(-29, 29))
+    var place = vector3(ap.random(-29, 29), 0, ap.random(-29, 29))
     if place.length() < 15 do
         continue
     end
     var height = ap.random(0.7, 1.5)
-    var turn = ap.Vec3(0, ap.random(0, 360), 0)
-    trunks.push(ap.transform(place + ap.Vec3(0, 0.5 * height, 0), turn, ap.Vec3(1, height, 1)))
-    crowns.push(ap.transform(place + ap.Vec3(0, height + 0.8 * height, 0), turn,
-        ap.Vec3(height, height, height)))
+    var turn = vector3(0, ap.random(0, 360), 0)
+    trunks.push(ap.transform(place + vector3(0, 0.5 * height, 0), turn, vector3(1, height, 1)))
+    crowns.push(ap.transform(place + vector3(0, height + 0.8 * height, 0), turn,
+        vector3(height, height, height)))
     shades.push(ap.hsv(ap.random(80, 140), ap.random(0.2, 0.5), ap.random(0.8, 1)))
 end
 
@@ -128,35 +128,35 @@ while ap.frame() do
         sun_angle += 8 * ap.delta()
     end
     var a = sun_angle * math.PI / 180
-    ap.sun(ap.Vec3(math.cos(a), -1.2, math.sin(a)), ap.Color(255, 244, 225))
+    ap.sun(vector3(math.cos(a), -1.2, math.sin(a)), ap.Color(255, 244, 225))
 
     var shown = model
     if shown != null and clips.length > 0 do
         shown.play(clips[clip], ap.time())
     end
 
-    var camera = ap.orbit(ap.Vec3(0, 1, 0), yaw, pitch, distance)
+    var camera = ap.orbit(<vector3 0 1 0>, yaw, pitch, distance)
     ap.clear(ap.Color(150, 190, 235))
     ap.scene_3d(camera, function()
         if not ap.casting_shadows() do
-            ap.draw_material(ground, grass, ap.Vec3(0, 0, 0))
+            ap.draw_material(ground, grass, vector3())
         end
         for i in 0..<5 do
             var x = double(i) * 1.1 - 2.2
-            ap.draw_material(ball, plastics[i], ap.Vec3(x, 0.5, 2))
-            ap.draw_material(ball, metals[i], ap.Vec3(x, 0.5, 3.2))
+            ap.draw_material(ball, plastics[i], vector3(x, 0.5, 2))
+            ap.draw_material(ball, metals[i], vector3(x, 0.5, 3.2))
         end
-        ap.draw_material(wall, wall_material, ap.Vec3(0, 1.5, -2), ap.Vec3(90, 0, 0))
-        ap.draw_material(block, crystal, ap.Vec3(-4, 0.9, 0), ap.Vec3(45, ap.time() * 40, 35),
-            ap.Vec3(0.6, 0.6, 0.6))
+        ap.draw_material(wall, wall_material, <vector3 0 1.5 -2>, <vector3 90 0 0>)
+        ap.draw_material(block, crystal, <vector3 -4 0.9 0>, vector3(45, ap.time() * 40, 35),
+            <vector3 0.6 0.6 0.6>)
         ap.draw_many(trunk, trunks, bark)
         ap.draw_many(crown, crowns, leaves, shades)
         if shown != null do
             # Scaled to two units tall and stood on the ground.
             var size = shown.size()
             var scale = 2 / math.max(size.y, 0.001)
-            ap.draw_model(shown, ap.Vec3(3.5, -shown.low().y * scale, -0.5), ap.WHITE,
-                ap.Vec3(0, -30, 0), ap.Vec3(scale, scale, scale))
+            ap.draw_model(shown, vector3(3.5, -shown.low().y * scale, -0.5), ap.WHITE,
+                <vector3 0 -30 0>, vector3(scale, scale, scale))
         end
     end, 16)
 
