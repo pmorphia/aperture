@@ -1,0 +1,407 @@
+# Visual effects: emitters (bursts, rates, lives, limits, motion, floors and collisions,
+# sub-emitters, local space, emitting along the way), drawing in 3D, with the effects on, in
+# 2D, and as meshes; composed effects with their timing, lights, and endings; the player and
+# its presets; trails; lightning; and the sprites.
+import "../aperture.fw" as ap
+import math
+import testing
+
+ap.Canvas? stage = null
+
+function setup_all
+    ap.open("aperture vfx tests", 320, 200, ap.HIDDEN + ap.NO_VSYNC)
+    stage = ap.Canvas(200, 120)
+end
+function teardown_all
+    ap.vfx.clear()
+    stage = null
+    ap.close()
+end
+function setup
+    ap.frame()
+    var canvas = stage
+    if canvas != null do
+        ap.draw_to(canvas)
+    end
+    ap.clear(ap.BLACK)
+    ap.use_effects(null)
+    ap.shadows(false)
+    ap.ambient(ap.Color(90, 90, 90))
+    ap.sun(<vector3 -0.4 -1 -0.6>, ap.Color(204, 204, 204))
+end
+
+private function lit(int pixel) returns bool
+    return pixel // 256 % 16777216 != 0
+end
+private function bright_pixels() returns int
+    var n = 0
+    for y in 0..<12 do
+        for x in 0..<20 do
+            if lit(ap.read_pixel(double(x) * 10 + 5, double(y) * 10 + 5)) do
+                n += 1
+            end
+        end
+    end
+    return n
+end
+private function camera() returns ap.Camera3D
+    return ap.Camera3D(<vector3 0 1 5>, <vector3 0 1 0>)
+end
+
+function test_bursts_live_out_their_lives
+    var e = ap.Emitter("dot").life(0.5).speed(1)
+    e.emit(20)
+    testing.assert_equal(e.count(), 20)
+    e.update(0.25)
+    testing.assert_equal(e.count(), 20)
+    e.update(0.3)
+    testing.assert_equal(e.count(), 0)
+    # no more than the limit at once
+    var few = ap.Emitter().limit(5)
+    few.emit(50)
+    testing.assert_equal(few.count(), 5)
+    few.clear()
+    testing.assert_equal(few.count(), 0)
+    e.free()
+    few.free()
+end
+
+function test_rates_emit_over_time
+    var e = ap.Emitter().rate(20).life(10)
+    e.place(vector3())
+    for i in 0..<10 do
+        e.update(0.1)
+    end
+    testing.assert(e.count() >= 19 and e.count() <= 21)
+    e.spawning = false
+    e.update(0.5)
+    var before = e.count()
+    e.update(0.5)
+    testing.assert_equal(e.count(), before)
+    # emitting for each unit moved fills the path
+    var trail = ap.Emitter().rate(0, 10).life(10)
+    trail.place(vector3())
+    trail.update(0.1)
+    trail.place(<vector3 2 0 0>)
+    trail.update(0.1)
+    testing.assert(trail.count() >= 19 and trail.count() <= 21)
+    var p = trail.particle(0) otherwise vector3(-1, -1, -1)
+    testing.assert(p.x >= 0 and p.x <= 2.01)
+    e.free()
+    trail.free()
+end
+
+function test_motion_follows_direction_and_gravity
+    var e = ap.Emitter().direction(<vector3 1 0 0>, 0).speed(2).life(5)
+    e.place(vector3())
+    e.emit(1)
+    e.update(0.5)
+    var p = e.particle(0) otherwise vector3()
+    testing.assert(math.abs(p.x - 1) < 0.01 and math.abs(p.y) < 0.01)
+    # turned by the placement: +y becomes +z
+    var turned = ap.Emitter().direction(<vector3 0 1 0>, 0).speed(2).life(5)
+    turned.place(vector3(), <vector3 0 0 1>)
+    turned.emit(1)
+    turned.update(0.5)
+    var q = turned.particle(0) otherwise vector3()
+    testing.assert(math.abs(q.z - 1) < 0.01 and math.abs(q.y) < 0.01)
+    # gravity pulls, drag slows
+    var falling = ap.Emitter().speed(0).falls(10).life(5)
+    falling.place(<vector3 0 10 0>)
+    falling.emit(1)
+    for i in 0..<10 do
+        falling.update(0.05)
+    end
+    var r = falling.particle(0) otherwise vector3()
+    testing.assert(r.y < 9 and r.y > 8)
+    # outward from a sphere's center
+    var out = ap.Emitter().sphere(1, true).outward().speed(1).life(5)
+    out.place(vector3())
+    out.emit(30)
+    out.update(0.5)
+    for i in 0..<30 do
+        var o = out.particle(i) otherwise vector3()
+        testing.assert(math.abs(o.length() - 1.5) < 0.02)
+    end
+    e.free()
+    turned.free()
+    falling.free()
+    out.free()
+end
+
+function test_floors_and_worlds_stop_particles
+    var e = ap.Emitter().speed(0).falls(20).life(5).floor(0, 0.5, 0)
+    e.place(<vector3 0 1 0>)
+    e.emit(10)
+    for i in 0..<60 do
+        e.update(1.0 / 60)
+        for k in 0..<e.count() do
+            var p = e.particle(k) otherwise vector3()
+            testing.assert(p.y >= -0.0001)
+        end
+    end
+    testing.assert_equal(e.count(), 10)
+    var dying = ap.Emitter().speed(0).falls(20).life(5).floor(0.5, 0, 0, true)
+    dying.place(<vector3 0 1 0>)
+    dying.emit(10)
+    for i in 0..<60 do
+        dying.update(1.0 / 60)
+    end
+    testing.assert_equal(dying.count(), 0)
+    # a wall in a collision world
+    var world = ap.World()
+    world.add_box(<vector3 1 -5 -5>, <vector3 2 5 5>)
+    var thrown = ap.Emitter().direction(<vector3 1 0 0>, 0).speed(5).life(5).collide(world, 0.5, 0)
+    thrown.place(vector3())
+    thrown.emit(5)
+    for i in 0..<60 do
+        thrown.update(1.0 / 60)
+    end
+    var w = thrown.particle(0) otherwise <vector3 9 9 9>
+    testing.assert(w.x < 1)
+    e.free()
+    dying.free()
+    thrown.free()
+end
+
+function test_sub_emitters_start_where_particles_end
+    var burst = ap.Emitter().speed(0).life(5)
+    var rocket = ap.Emitter().speed(0).life(0.2).on_death(burst, 7)
+    rocket.place(<vector3 0 3 0>)
+    rocket.emit(2)
+    burst.update(0)
+    rocket.update(0.3)
+    testing.assert_equal(rocket.count(), 0)
+    testing.assert_equal(burst.count(), 14)
+    var p = burst.particle(0) otherwise vector3()
+    testing.assert(math.abs(p.y - 3) < 0.01)
+    var splash = ap.Emitter().speed(0).life(5)
+    var rain = ap.Emitter().speed(0).falls(30).life(5).floor(0, 0, 0, true).on_hit(splash, 3)
+    rain.place(<vector3 0 1 0>)
+    rain.emit(4)
+    for i in 0..<60 do
+        rain.update(1.0 / 60)
+    end
+    testing.assert_equal(splash.count(), 12)
+    burst.free()
+    rocket.free()
+    splash.free()
+    rain.free()
+end
+
+function test_local_particles_move_with_their_emitter
+    var aura = ap.Emitter().speed(0).life(5).local()
+    aura.place(vector3())
+    aura.emit(1)
+    aura.update(0.1)
+    aura.place(<vector3 5 0 0>)
+    aura.update(0.1)
+    var p = aura.particle(0) otherwise vector3()
+    testing.assert(math.abs(p.x - 5) < 0.01)
+    aura.free()
+end
+
+function test_emitters_draw_in_3d_and_2d
+    var e = ap.Emitter("glow").speed(0).life(5).size(1).brightness(2)
+    e.place(<vector3 0 1 0>)
+    e.emit(1)
+    e.update(0.01)
+    ap.clear(ap.BLACK)
+    ap.begin_3d(camera())
+    e.draw()
+    ap.end_3d()
+    testing.assert(lit(ap.read_pixel(100, 60)))
+    testing.assert(not lit(ap.read_pixel(5, 5)))
+    # with the effects on: soft, bright, and blooming
+    var fx = ap.Effects.preset("realistic")
+    ap.use_effects(fx)
+    ap.clear(ap.BLACK)
+    ap.begin_3d(camera())
+    ap.draw(ap.plane(10, 10), vector3())
+    e.draw()
+    ap.end_3d()
+    ap.use_effects(null)
+    testing.assert(lit(ap.read_pixel(100, 60)))
+    # every sprite and every way of facing
+    for kind in ap.SPRITES do
+        for way in ap.FACINGS do
+            var k = ap.Emitter(kind).speed(0.5).life(5).size(0.5).facing(way)
+            k.place(<vector3 0 1 0>)
+            k.emit(3)
+            k.update(0.05)
+            ap.begin_3d(camera())
+            k.draw()
+            ap.end_3d()
+            k.free()
+        end
+    end
+    # in 2D, a unit is `pixels` long
+    var flat = ap.Emitter("dot").speed(0).life(5).size(1).flat(20)
+    flat.place_2d(vector2(100, 60))
+    flat.emit(1)
+    flat.update(0.01)
+    var p = flat.particle(0) otherwise vector3()
+    testing.assert(math.abs(p.x - 5) < 0.01 and math.abs(p.y + 3) < 0.01)
+    ap.clear(ap.BLACK)
+    flat.draw_2d()
+    testing.assert(lit(ap.read_pixel(100, 60)))
+    testing.assert(not lit(ap.read_pixel(130, 60)))
+    e.free()
+    flat.free()
+end
+
+function test_particles_as_meshes
+    var rock = ap.sculpt.sphere(0.5).mesh(16)
+    var e = ap.Emitter().speed(0).life(5).size(1).spin(90).mesh(rock, ap.Material(ap.WHITE, 0, 0.8))
+    e.colors([ap.WHITE])
+    e.place(<vector3 0 1 0>)
+    e.emit(1)
+    e.update(0.1)
+    ap.clear(ap.BLACK)
+    ap.begin_3d(camera())
+    e.draw()
+    ap.end_3d()
+    testing.assert(lit(ap.read_pixel(100, 60)))
+    e.free()
+end
+
+function test_effects_keep_time
+    var flash = ap.Emitter().speed(0).life(0.2)
+    var later = ap.Emitter().speed(0).life(0.2)
+    var stream = ap.Emitter().speed(0).life(0.2).rate(50)
+    var fx = ap.Vfx("test").add(flash, 0, 0, 5).add(later, 0.5, 0, 3).add(stream, 0, 0.3)
+    fx.place(vector3())
+    fx.update(0.1)
+    testing.assert_equal(flash.count(), 5)
+    testing.assert_equal(later.count(), 0)
+    testing.assert(stream.count() > 0)
+    testing.assert(not fx.finished())
+    fx.update(0.35)
+    testing.assert_equal(later.count(), 0)
+    fx.update(0.1)
+    testing.assert_equal(later.count(), 3)
+    for i in 0..<20 do
+        fx.update(0.1)
+    end
+    testing.assert(fx.finished())
+    # one that lasts finishes only after stop()
+    var lasting = ap.Vfx().add(ap.Emitter().speed(0).life(0.1).rate(10))
+    for i in 0..<10 do
+        lasting.update(0.1)
+    end
+    testing.assert(not lasting.finished())
+    lasting.stop()
+    for i in 0..<10 do
+        lasting.update(0.1)
+    end
+    testing.assert(lasting.finished())
+    fx.free()
+    lasting.free()
+end
+
+function test_effects_light_and_release_lights
+    var fx = ap.Vfx().add(ap.Emitter().speed(0).life(0.1), 0, 0, 1).light(ap.ORANGE, 5, 1, 0, 0.3)
+    var played = ap.vfx.play(fx, vector3())
+    testing.assert_equal(ap.vfx.count(), 1)
+    ap.vfx.update(0.05)
+    for i in 0..<20 do
+        ap.vfx.update(0.05)
+    end
+    testing.assert_equal(ap.vfx.count(), 0)
+    testing.assert(played.finished())
+    # every light slot is free again; a stronger want takes the weakest
+    int[] taken = []
+    int[] owners = []
+    for i in 0..<4 do
+        var owner = ap.vfx.light_owner()
+        owners.push(owner)
+        taken.push(ap.vfx.take_light(owner, 1 + double(i)))
+    end
+    testing.assert(taken.index_of(-1) < 0)
+    testing.assert_equal(ap.vfx.take_light(ap.vfx.light_owner(), 0.5), -1)
+    var strong = ap.vfx.light_owner()
+    var stolen = ap.vfx.take_light(strong, 10)
+    testing.assert_equal(stolen, taken[0])
+    testing.assert_equal(ap.vfx.take_light(owners[0], 1), -1)
+    ap.vfx.give_light(stolen, strong)
+    for i, slot in taken do
+        ap.vfx.give_light(slot, owners[i])
+    end
+end
+
+function test_presets_play
+    ap.Vfx[] all = [ap.vfx.fire(), ap.vfx.smoke(), ap.vfx.campfire(), ap.vfx.torch(),
+        ap.vfx.embers_area(), ap.vfx.explosion(), ap.vfx.sparks(), ap.vfx.muzzle_flash(),
+        ap.vfx.shockwave(), ap.vfx.dust(), ap.vfx.splash(), ap.vfx.magic(), ap.vfx.portal(),
+        ap.vfx.heal(), ap.vfx.teleport(), ap.vfx.poison(), ap.vfx.firework(), ap.vfx.rain(4),
+        ap.vfx.snow(4), ap.vfx.fireflies(), ap.vfx.motes()]
+    for fx in all do
+        fx.place(vector3())
+        fx.warm(0.5)
+        testing.assert(fx.count() > 0)
+        ap.begin_3d(camera())
+        fx.draw()
+        ap.end_3d()
+        fx.free()
+    end
+    # flat for 2D
+    var boom = ap.vfx.explosion(0.5).flat(30)
+    ap.vfx.play_2d(boom, vector2(100, 60))
+    ap.vfx.update(0.1)
+    ap.clear(ap.BLACK)
+    ap.vfx.draw_2d()
+    testing.assert(bright_pixels() > 0)
+    ap.vfx.clear()
+end
+
+function test_trails_follow_and_fade
+    var t = ap.Trail(0.5, 0.3)
+    for i in 0..<10 do
+        t.add(vector3(double(i) * 0.2 - 1, 1, 0))
+        t.update(0.02)
+    end
+    testing.assert_equal(t.count(), 10)
+    ap.clear(ap.BLACK)
+    ap.begin_3d(camera())
+    t.draw()
+    ap.end_3d()
+    testing.assert(bright_pixels() > 0)
+    t.update(1)
+    testing.assert_equal(t.count(), 0)
+    # a blade's sweep
+    var swing = ap.vfx.slash()
+    for i in 0..<8 do
+        var a = double(i) * 0.3
+        swing.add_blade(vector3(0, 1, 0), vector3(math.cos(a), 1 + math.sin(a), 0))
+        swing.update(0.01)
+    end
+    ap.clear(ap.BLACK)
+    ap.begin_3d(camera())
+    swing.draw_blade()
+    ap.end_3d()
+    testing.assert(bright_pixels() > 0)
+    t.free()
+    swing.free()
+end
+
+function test_lightning
+    var bolt = ap.Lightning(<vector3 -1 2 0>, <vector3 1 0 0>)
+    testing.assert(not bolt.active())
+    bolt.strike(0.3)
+    bolt.update(0.01)
+    testing.assert(bolt.active())
+    ap.clear(ap.BLACK)
+    ap.begin_3d(camera())
+    bolt.draw()
+    ap.end_3d()
+    testing.assert(bright_pixels() > 3)
+    bolt.update(0.5)
+    testing.assert(not bolt.active())
+end
+
+function test_bad_names
+    testing.expect_error(ValueError, function() => ap.Emitter("cheese"))
+    testing.expect_error(ValueError, function() => ap.Emitter().facing("sideways"))
+    testing.expect_error(ValueError, function() => ap.Emitter().frames("backwards"))
+    testing.expect_error(ValueError, function() => ap.vfx_sprite("cheese"))
+end

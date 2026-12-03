@@ -1,0 +1,284 @@
+# A ruined shrine at dusk where every effect is made in code: no textures from disk, no
+# effect editor. It shows the visual effects of beta-10:
+#
+#   - ap.vfx presets: a campfire and torches (flames, embers, smoke, flickering light), a
+#     standing portal that bends the view through it, a magic circle, fireflies, and, on keys
+#     or clicks, explosions, sparks, shockwaves, heals, teleports, splashes, fireworks, and
+#     lightning
+#   - Emitters of your own: the waterfall of sparks from the brazier, built here
+#   - a Trail: the sweep of the floating sword
+#   - weather: rain or snow that follows the camera
+#   - the effects of beta-6 underneath: bloom makes the bright particles glow, soft particles
+#     melt into the ground, smoke is lit by the sky and the fire
+#
+# Click the ground for an explosion. 1 sparks, 2 shockwave, 3 heal, 4 teleport, 5 splash,
+# 6 firework, 7 lightning, 8 poison; R rain, N snow, T time of day, the arrow keys or the
+# mouse (right button held) turn the camera, the wheel zooms.
+#
+#     flywheel examples/beta-10-vfx.fw
+#     flywheel examples/beta-10-vfx.fw -- autopilot     # plays everything by itself
+import "../aperture.fw" as ap
+import math
+import os
+
+ap.open("Aperture beta-10: visual effects", 1280, 720, ap.RESIZABLE)
+ap.shadows(true, 2048, 0.8)
+ap.shadow_softness(2)
+var autopilot = os.args().contains("autopilot")
+var sky = ap.Sky()
+var hours = [19.2, 17.0, 21.5, 13.0]
+var hour = 0
+sky.time(hours[hour])
+ap.use_sky(sky)
+var fx = ap.Effects.preset("realistic")
+fx.bloom = 0.45
+fx.haze = 0.01
+ap.use_effects(fx)
+var s = ap.sculpt
+
+# --- The shrine, sculpted ---------------------------------------------------------------------
+var ground = ap.plane(80, 80)
+var grass = ap.surface("ground", ap.hex("#5d6b43"), ap.hex("#6e7a4c"), ap.hex("#7a6a58"), 0.35)
+var stone = ap.surface("stone", ap.WHITE, null, null, 1.2)
+var pillar = s.cylinder(0.35, 3, 0.05, <vector3 0 1.5 0>).add(s.box(<vector3 0.95 0.25 0.95>, 0.04,
+    <vector3 0 3.05 0>), 0.03).add(s.box(<vector3 0.95 0.3 0.95>, 0.04, <vector3 0 0.15 0>), 0.03)
+pillar = pillar.displace(0.03, 0.2, "lumps").paint(ap.hex("#a09a8e"))
+var pillar_mesh = pillar.mesh(90, 0.7, 0.6)
+var broken = s.cylinder(0.35, 1.4, 0.05, <vector3 0 0.7 0>).cut(s.box(<vector3 1 1 1>, 0, <vector3 0.3 1.6 0>).turn(<vector3 0 0 35>))
+var broken_mesh = broken.displace(0.03, 0.2, "lumps").paint(ap.hex("#a09a8e")).mesh(80, 0.7, 0.6)
+var ring = s.torus(1.0, 0.18).turn(<vector3 90 0 0>).move(<vector3 0 1.35 0>).add(s.box(<vector3 0.5 0.3 0.5>,
+    0.05, <vector3 0 0.15 0>), 0.1).displace(0.02, 0.15, "lumps").paint(ap.hex("#8c8880"))
+var gate_mesh = ring.mesh(110, 0.7, 0.6)
+var brazier = s.lathe([<vector2 0.12 0>, <vector2 0.18 0.1>, <vector2 0.1 0.5>, <vector2 0.12 0.9>,
+    <vector2 0.45 1.05>, <vector2 0.5 1.15>], 0.04).paint(ap.hex("#5a4a3c"))
+var brazier_mesh = brazier.mesh(90, 0.6, 0.7)
+var metal = ap.surface("metal", ap.WHITE, null, null, 2)
+var logs = s.capsule(<vector3 -0.4 0.07 0>, <vector3 0.4 0.07 0>, 0.07).add(s.capsule(<vector3 0 0.07 -0.4>,
+    <vector3 0 0.07 0.4>, 0.07), 0.02).add(s.capsule(<vector3 -0.3 0.12 -0.3>, <vector3 0.3 0.12 0.3>, 0.06), 0.02)
+var logs_mesh = logs.paint(ap.hex("#4a3324")).mesh(70, 0.7)
+var bark = ap.surface("bark", ap.WHITE, null, null, 3)
+var stones_ring = s.empty()
+for i in 0..<9 do
+    var a = double(i) / 9 * math.PI * 2
+    stones_ring = stones_ring.add(s.ellipsoid(<vector3 0.13 0.09 0.11>, vector3(math.cos(a) * 0.62, 0.05, math.sin(a) * 0.62)), 0.02)
+end
+var stones_mesh = stones_ring.displace(0.02, 0.06, "lumps").paint(ap.hex("#7d776e")).mesh(80, 0.7, 0.5)
+var sword_shape = s.box(<vector3 0.06 0.9 0.015>, 0.005, <vector3 0 0.55 0>).add(s.box(<vector3 0.28 0.04 0.05>,
+    0.01, <vector3 0 0.08 0>), 0.005).add(s.capsule(<vector3 0 -0.12 0>, <vector3 0 0.06 0>, 0.022), 0.005)
+var sword_mesh = sword_shape.paint(ap.hex("#c8ccd4")).mesh(80, 0.5, 0.3)
+var steel = ap.Material(ap.WHITE, 0.9, 0.3)
+
+# --- Effects that stay ------------------------------------------------------------------------
+var campfire = ap.vfx.campfire(1.1)
+campfire.place(<vector3 0 0.05 0>)
+campfire.warm(3)
+vector3[] torch_spots = [<vector3 -4 3.35 -4>, <vector3 4 3.35 -4>, <vector3 -4 3.35 4>]
+ap.Vfx[] torches = []
+for spot in torch_spots do
+    var t = ap.vfx.torch(1.3)
+    t.place(spot)
+    t.warm(1)
+    torches.push(t)
+end
+var portal = ap.vfx.portal(ap.Color(120, 170, 255), 0.95)
+portal.place(<vector3 0 1.35 -6>, <vector3 0 0 1>)
+portal.warm(2)
+var circle = ap.vfx.magic(ap.Color(190, 120, 255), 1.2)
+circle.place(<vector3 5 0.02 1.5>)
+circle.warm(2)
+var fireflies = ap.vfx.fireflies(14)
+fireflies.place(<vector3 0 0 0>)
+fireflies.warm(6)
+
+# An emitter of our own: sparks pouring over the brazier's rim like a waterfall of light.
+var brazier_at = <vector3 4 0 4>
+var cascade = ap.Emitter("spark").ring(0.45).rate(90).limit(500).life(0.8, 1.4)
+cascade = cascade.direction(<vector3 0 1 0>, 50).speed(0.6, 1.4).falls(6).drag(0.4).floor(0, 0.25, 0.4)
+cascade = cascade.size(0.02, 0.035).stretch(0.05).colors([ap.Color(255, 250, 220), ap.Color(120, 220, 255),
+    ap.Color(60, 120, 255, 0)], [0, 0.3, 1]).brightness(6).soft(0)
+cascade.place(brazier_at + <vector3 0 1.12 0>)
+var brazier_glow = ap.Emitter("glow").point().rate(5).life(0.6).speed(0).size(1.6)
+brazier_glow = brazier_glow.colors([ap.Color(80, 160, 255, 0), ap.Color(80, 160, 255, 90), ap.Color(80, 160, 255, 0)]).brightness(2)
+brazier_glow.place(brazier_at + <vector3 0 1.25 0>)
+
+# The floating sword and its sweep.
+var swing = ap.vfx.slash(ap.Color(150, 200, 255))
+swing.brightness = 5
+
+var rain = ap.vfx.rain(24)
+var snow = ap.vfx.snow(24)
+var raining = false
+var snowing = false
+var bolt = ap.Lightning(<vector3 -6 14 -10>, <vector3 -3 0 -5>)
+
+# --- Playing them -------------------------------------------------------------------------------
+var yaw = 25.0
+var pitch = 16.0
+var distance = 12.0
+var target = <vector3 0 1.2 0>
+
+function ground_point(vector2 screen) returns vector3?
+    var ray = ap.screen_ray(screen)
+    if ray.direction.y > -0.01 do
+        return null
+    end
+    var t = -ray.origin.y / ray.direction.y
+    return ray.at(t)
+end
+
+function trigger(int kind, vector3 at)
+    if kind == 0 do
+        ap.vfx.play(ap.vfx.explosion(), at)
+    else if kind == 1 do
+        ap.vfx.play(ap.vfx.sparks(), at + <vector3 0 1 0>, <vector3 0 0.3 1>)
+    else if kind == 2 do
+        ap.vfx.play(ap.vfx.shockwave(), at)
+    else if kind == 3 do
+        ap.vfx.play(ap.vfx.heal(), at)
+    else if kind == 4 do
+        ap.vfx.play(ap.vfx.teleport(), at)
+    else if kind == 5 do
+        ap.vfx.play(ap.vfx.splash(1.5), at)
+    else if kind == 6 do
+        ap.vfx.play(ap.vfx.firework(ap.Color(255, 80, 140), ap.Color(255, 220, 120)), at)
+    else if kind == 7 do
+        bolt.to = at
+        bolt.from = at + <vector3 -3 14 -4>
+        bolt.strike(0.45)
+        ap.vfx.play(ap.vfx.shockwave(ap.Color(180, 200, 255), 0.6), at)
+    else if kind == 8 do
+        var cloud = ap.vfx.poison()
+        ap.vfx.play(cloud, at)
+        cloud.stop()      # it is over once its cloud has drifted away
+    end
+end
+
+var keys = [ap.KEY_1, ap.KEY_1 + 1, ap.KEY_1 + 2, ap.KEY_1 + 3, ap.KEY_1 + 4, ap.KEY_1 + 5, ap.KEY_1 + 6, ap.KEY_1 + 7]
+var demo_clock = 0.0
+var demo_next = 0
+vector3[] demo_spots = [<vector3 2.5 0 -2>, <vector3 -2.5 0 1.5>, <vector3 1.5 0 2.5>, <vector3 -2 0 -2.5>]
+
+while ap.frame() do
+    var dt = ap.delta()
+    if ap.key_pressed(ap.KEY_ESCAPE) do
+        ap.quit()
+    end
+    if ap.mouse_down(ap.MOUSE_RIGHT) do
+        yaw -= ap.mouse_delta().x * 0.3
+        pitch = math.clamp(pitch + ap.mouse_delta().y * 0.2, -5.0, 70.0)
+    end
+    if ap.key_down(ap.KEY_LEFT) do
+        yaw += 60 * dt
+    end
+    if ap.key_down(ap.KEY_RIGHT) do
+        yaw -= 60 * dt
+    end
+    if ap.key_down(ap.KEY_UP) do
+        pitch = math.min(pitch + 40 * dt, 70.0)
+    end
+    if ap.key_down(ap.KEY_DOWN) do
+        pitch = math.max(pitch - 40 * dt, -5.0)
+    end
+    distance = math.clamp(distance - ap.wheel().y * 0.6, 4.0, 30.0)
+    if ap.key_pressed(ap.KEY_T) do
+        hour = (hour + 1) % hours.length
+    end
+    sky.time(ap.lerp(sky.hours, hours[hour], math.min(dt * 2, 1.0)))
+    if ap.key_pressed(ap.KEY_R) do
+        raining = not raining
+    end
+    if ap.key_pressed(ap.KEY_N) do
+        snowing = not snowing
+    end
+    var camera = ap.orbit(target, yaw, pitch, distance)
+
+    # Effects on demand, where the mouse points (or ahead of the camera).
+    var aim = ground_point(ap.mouse()) otherwise <vector3 0 0 2>
+    if ap.mouse_pressed(ap.MOUSE_LEFT) do
+        trigger(0, aim)
+    end
+    for i, key in keys do
+        if ap.key_pressed(key) do
+            trigger(i + 1, aim)
+        end
+    end
+    if autopilot do
+        yaw += 6 * dt
+        demo_clock += dt
+        if demo_clock > 1.6 do
+            demo_clock = 0
+            trigger(demo_next % 9, demo_spots[demo_next % demo_spots.length])
+            demo_next += 1
+        end
+        raining = demo_next % 18 >= 9
+    end
+
+    # Everything moves on.
+    ap.vfx.update(dt)
+    campfire.update(dt)
+    for t in torches do
+        t.update(dt)
+    end
+    portal.update(dt)
+    circle.update(dt)
+    fireflies.update(dt)
+    cascade.update(dt)
+    brazier_glow.update(dt)
+    var weather_at = vector3(target.x, 0, target.z)
+    rain.place(weather_at)
+    snow.place(weather_at)
+    if raining and not rain.playing do
+        rain.restart()
+    else if not raining and rain.playing do
+        rain.stop()
+    end
+    if snowing and not snow.playing do
+        snow.restart()
+    else if not snowing and snow.playing do
+        snow.stop()
+    end
+    rain.update(dt)
+    snow.update(dt)
+    bolt.update(dt)
+
+    # The sword circles the campfire, swinging, its sweep trailing behind.
+    var a = ap.time() * 1.3
+    var center = vector3(math.cos(a) * 2.2, 1.3 + math.sin(a * 2) * 0.2, math.sin(a) * 2.2)
+    var swing_angle = math.sin(ap.time() * 4.0) * 80
+    var blade = ap.Mat4.translation(center) * ap.Mat4.rotation(<vector3 0 1 0>, -a * 180 / math.PI) * ap.Mat4.rotation(<vector3 1 0 0>, swing_angle + 90)
+    swing.add_blade(blade.transform_point(<vector3 0 0.2 0>), blade.transform_point(<vector3 0 1.0 0>))
+    swing.update(dt)
+
+    ap.clear(ap.SKY)
+    ap.scene_3d(camera, function()
+        ap.draw_material(ground, grass, vector3())
+        for i, spot in torch_spots do
+            ap.draw_material(pillar_mesh, stone, vector3(spot.x, 0, spot.z), vector3(0, double(i) * 40, 0))
+        end
+        ap.draw_material(broken_mesh, stone, <vector3 4.5 0 -1.5>, <vector3 0 60 0>)
+        ap.draw_material(broken_mesh, stone, <vector3 -5 0 0.5>, <vector3 0 200 0>, <vector3 0.8 0.8 0.8>)
+        ap.draw_material(gate_mesh, stone, <vector3 0 0 -6>)
+        ap.draw_material(brazier_mesh, metal, brazier_at)
+        ap.draw_material(logs_mesh, bark, vector3())
+        ap.draw_material(stones_mesh, stone, vector3())
+        ap.draw_at(sword_mesh, blade, steel)
+        # effects after the solid things
+        campfire.draw()
+        for t in torches do
+            t.draw()
+        end
+        portal.draw()
+        circle.draw()
+        fireflies.draw()
+        cascade.draw()
+        brazier_glow.draw()
+        swing.draw_blade()
+        rain.draw()
+        snow.draw()
+        bolt.draw()
+        ap.vfx.draw()
+    end, 16)
+    ap.text("click: explosion   1 sparks  2 shockwave  3 heal  4 teleport  5 splash  6 firework  7 lightning  8 poison", 14, 12, 16)
+    ap.text("R rain   N snow   T time of day   effects playing {ap.vfx.count()}   particles {ap.vfx.particles()}   {int(ap.fps())} fps", 14, 32, 16)
+end
+ap.close()

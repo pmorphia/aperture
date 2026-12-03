@@ -7340,6 +7340,1510 @@ class Tilemap
     end
 end
 
+# --- Visual effects ----------------------------------------------------------------------------
+
+# Where each setting of an Emitter sits in what native/vfx.h reads.
+private const int VX_SHAPE = 0
+private const int VX_SHAPE_SIZE = 1
+private const int VX_SURFACE = 4
+private const int VX_RATE = 5
+private const int VX_PER_UNIT = 6
+private const int VX_LIMIT = 7
+private const int VX_LIFE = 8
+private const int VX_SPEED = 10
+private const int VX_DIRECTION = 12
+private const int VX_SPREAD = 15
+private const int VX_RADIAL = 16
+private const int VX_INHERIT = 17
+private const int VX_GRAVITY = 18
+private const int VX_DRAG = 21
+private const int VX_TURBULENCE = 22
+private const int VX_VORTEX = 25
+private const int VX_ATTRACT = 26
+private const int VX_SIZE = 27
+private const int VX_ASPECT = 29
+private const int VX_SPIN = 30
+private const int VX_RANDOM_ANGLE = 32
+private const int VX_FACING = 33
+private const int VX_STRETCH = 34
+private const int VX_GLOW = 35
+private const int VX_INTENSITY = 36
+private const int VX_LIT = 37
+private const int VX_SOFT = 38
+private const int VX_DISTORT = 39
+private const int VX_JITTER = 40
+private const int VX_FRAMES = 41
+private const int VX_FLOOR = 46
+private const int VX_WORLD = 51
+private const int VX_LOCAL = 52
+private const int VX_TRAIL = 53
+private const int VX_DEATH = 56
+private const int VX_HIT = 58
+private const int VX_SORT = 60
+private const int VX_SEED = 61
+private const int VX_COUNT = 62
+
+# The sprites particles are drawn with, painted in code: soft lights, sparks, smoke and fire
+# (both animated, 16 frames), rings, stars, lens flares, shards, snowflakes, clouds, magic
+# circles, drops, bubbles, and the strips trails are drawn with.
+const string[] SPRITES = ["glow", "dot", "spark", "smoke", "fire", "ring", "star", "flare",
+    "shard", "flake", "cloud", "rune", "drop", "bubble", "trail", "slash", "pixel"]
+const string[] FACINGS = ["camera", "velocity", "ground", "upright", "emitter"]
+const string[] EMITTER_SHAPES = ["point", "sphere", "box", "disc", "line", "hemisphere"]
+private map<string, Texture> vfx_sprites = {}
+private int vfx_sprite_session = 0
+
+# A sprite for particles by name (one of SPRITES), painted once and kept.
+function vfx_sprite(string kind) returns Texture
+    if vfx_sprite_session != nat.ap_session() do
+        vfx_sprites = {}
+        vfx_sprite_session = nat.ap_session()
+    end
+    if kind in vfx_sprites do
+        return vfx_sprites[kind]
+    end
+    var index = SPRITES.index_of(kind)
+    if index < 0 do
+        throw ValueError("there is no particle sprite '{kind}' (see SPRITES)")
+    end
+    var size = 128
+    if kind == "rune" do
+        size = 512
+    end
+    var texture = Texture(nat.ap_vfx_sprite(index, size, 7))
+    vfx_sprites[kind] = texture
+    return texture
+end
+
+# A rotation that turns +y toward `up` (an effect's "out": up from the ground, out of a wall,
+# forward from a barrel).
+private function vfx_orient(vector3 position, vector3 up) returns Mat4
+    var y = up.normalized() if up.length() > 1e-9 else <vector3 0 1 0>
+    var helper = <vector3 0 0 1> if math.abs(y.z) < 0.9 else <vector3 1 0 0>
+    var x = y.cross(helper).normalized()
+    var z = x.cross(y)
+    return Mat4(x.x, x.y, x.z, 0, y.x, y.y, y.z, 0, z.x, z.y, z.z, 0, position.x, position.y,
+        position.z, 1)
+end
+private function vfx_keys(Color[] colors, double[] times, double[] brightness) returns double[]
+    double[] keys = []
+    for i, c in colors do
+        var t = times[i] if i < times.length else (double(i) / double(math.max(colors.length - 1, 1)))
+        var k = brightness[i] if i < brightness.length else 1.0
+        keys.push(t)
+        keys.push(double(c.r) / 255)
+        keys.push(double(c.g) / 255)
+        keys.push(double(c.b) / 255)
+        keys.push(double(c.a) / 255)
+        keys.push(k)
+    end
+    return keys
+end
+
+# A source of particles: where they start (a shape), how many, how they move (speed and
+# spread, gravity, drag, swirling turbulence, vortices, bouncing off the floor or a collision
+# World), how they look over their life (colors, brightness, size, spin, animated sprites),
+# and how they are drawn (facing the camera, stretched along their motion, flat on the
+# ground, glowing or lit like smoke, soft where they meet surfaces, bending the picture
+# behind them, trailing ribbons, or as tumbling meshes). Built by chaining:
+#
+#     var sparks = ap.Emitter("spark").sphere(0.1).outward().speed(4, 9).falls().life(0.4, 0.9)
+#     sparks = sparks.size(0.03).stretch(0.04).colors([ap.WHITE, ap.ORANGE, ap.RED.fade(0)])
+#     sparks = sparks.brightness(6).floor(0, 0.3)
+#     ...
+#     sparks.place(hit_point, hit_normal)
+#     sparks.emit(40)
+#     sparks.update()                      # every frame
+#     ap.scene_3d(camera, function() ... sparks.draw() end)   # after the solid things
+#
+# Simulation and drawing run natively, so thousands of particles cost little. Lengths are in
+# units (meters, for 3D); flat() makes an emitter for 2D drawing.
+class Emitter
+    readonly int id
+    # Whether it emits at its rate (bursts and emit() always do).
+    bool spawning = true
+    private double[] s = []
+    private double[] keys = []
+    private double[] keys2 = []
+    private double[] size_keys = []
+    private bool dirty = true
+    private bool colors_dirty = true
+    private string sprite_name = "glow"
+    private Texture? image = null
+    private Mesh? shape_mesh = null
+    private Material? shape_material = null
+    private Emitter? death_target = null
+    private Emitter? hit_target = null
+    private Mat4 where = Mat4()
+    private bool jump = true
+    private bool moved = true
+    private double pixels = 0
+    private double floor_base = 0
+    private int session = 0
+
+    constructor(string sprite = "glow")
+        this.id = nat.ap_vfx_new()
+        this.session = nat.ap_session()
+        for i in 0..<VX_COUNT do
+            this.s.push(0.0)
+        end
+        this.s[VX_LIMIT] = 1000
+        this.s[VX_LIFE] = 1
+        this.s[VX_LIFE + 1] = 1
+        this.s[VX_SPEED] = 1
+        this.s[VX_SPEED + 1] = 1
+        this.s[VX_DIRECTION + 1] = 1
+        this.s[VX_SPREAD] = 30
+        this.s[VX_TURBULENCE + 1] = 1
+        this.s[VX_TURBULENCE + 2] = 0.5
+        this.s[VX_SIZE] = 0.1
+        this.s[VX_SIZE + 1] = 0.1
+        this.s[VX_ASPECT] = 1
+        this.s[VX_RANDOM_ANGLE] = 1
+        this.s[VX_GLOW] = 1
+        this.s[VX_INTENSITY] = 1
+        this.s[VX_SOFT] = 0.2
+        this.s[VX_FRAMES] = 1
+        this.s[VX_FRAMES + 1] = 1
+        this.s[VX_FRAMES + 2] = 1
+        this.s[VX_TRAIL + 2] = 1
+        this.s[VX_SORT] = 1
+        this.keys = vfx_keys([WHITE, Color(255, 255, 255, 0)], [], [])
+        this.sprite(sprite)
+    end
+    destructor
+        this.free()
+    end
+    function free()
+        if this.session != 0 and this.session == nat.ap_session() do
+            nat.ap_vfx_free(this.id)
+        end
+        this.session = 0
+    end
+    private function set(int index, double value) returns Emitter
+        this.s[index] = value
+        this.dirty = true
+        return this
+    end
+    private function pair(int index, double low, double high) returns Emitter
+        this.s[index] = low
+        this.s[index + 1] = high if high >= 0 else low
+        this.dirty = true
+        return this
+    end
+
+    # --- What they look like
+    # Draws particles with a sprite by name (see SPRITES); "smoke" and "fire" animate.
+    function sprite(string kind) returns Emitter
+        if SPRITES.index_of(kind) < 0 do
+            throw ValueError("there is no particle sprite '{kind}' (see SPRITES)")
+        end
+        this.sprite_name = kind
+        this.image = null
+        var animated = kind == "smoke" or kind == "fire"
+        this.s[VX_FRAMES] = 4.0 if animated else 1.0
+        this.s[VX_FRAMES + 1] = 4.0 if animated else 1.0
+        this.s[VX_FRAMES + 2] = 16.0 if animated else 1.0
+        this.s[VX_FRAMES + 3] = 0
+        this.dirty = true
+        return this
+    end
+    # Draws particles with your own texture: a sheet of `columns` by `rows` frames (all of
+    # them unless `frames` is given), played over each particle's life.
+    function texture(Texture image, int columns = 1, int rows = 1, int frames = 0) returns Emitter
+        this.image = image
+        this.sprite_name = ""
+        this.s[VX_FRAMES] = double(math.max(columns, 1))
+        this.s[VX_FRAMES + 1] = double(math.max(rows, 1))
+        this.s[VX_FRAMES + 2] = double(frames if frames > 0 else math.max(columns * rows, 1))
+        this.dirty = true
+        return this
+    end
+    # How frames play: "life" (start to end over each particle's life), "random" (each
+    # particle shows one), or "loop" (at `rate` frames a second).
+    function frames(string mode, double rate = 12) returns Emitter
+        var modes = ["life", "random", "loop"]
+        if modes.index_of(mode) < 0 do
+            throw ValueError("frames play over 'life', 'random', or 'loop', not '{mode}'")
+        end
+        this.s[VX_FRAMES + 3] = double(modes.index_of(mode))
+        this.s[VX_FRAMES + 4] = rate
+        this.dirty = true
+        return this
+    end
+    # Draws each particle as a copy of a mesh (rocks, coins, leaves, shell casings) that
+    # tumbles as it spins, tinted by its color and lit like other meshes.
+    function mesh(Mesh shape, Material? material = null) returns Emitter
+        this.shape_mesh = shape
+        this.shape_material = material
+        return this
+    end
+    # Colors over each particle's life, evenly spaced unless `times` (0 to 1) are given, and
+    # how bright at each (above 1 glows; with effects on, blooms). Alpha fades them.
+    function colors(Color[] colors, double[] times = [], double[] brightness = []) returns Emitter
+        this.keys = vfx_keys(colors, times, brightness)
+        this.colors_dirty = true
+        return this
+    end
+    # A second set of colors: each particle takes its own mix of the two (fireworks of two
+    # colors, leaves of many greens).
+    function variety(Color[] colors, double[] times = [], double[] brightness = []) returns Emitter
+        this.keys2 = vfx_keys(colors, times, brightness)
+        this.colors_dirty = true
+        return this
+    end
+    # How bright every particle is (multiplies the colors: 1 as they are; 3 to 10 for fire,
+    # sparks, and magic, which then bloom).
+    function brightness(double amount) returns Emitter
+        return this.set(VX_INTENSITY, amount)
+    end
+    # Particles brighten or darken one from another by up to this fraction.
+    function jitter(double amount) returns Emitter
+        return this.set(VX_JITTER, amount)
+    end
+    # How much particles add light (1: fire, sparks, magic) rather than cover what is behind
+    # them (0: smoke, dust, leaves).
+    function glow(double amount = 1) returns Emitter
+        return this.set(VX_GLOW, amount)
+    end
+    # Shades particles by the sun, the ambient light, and point lights, as round puffs (smoke,
+    # dust, clouds): 0 not at all, 1 fully.
+    function lit(double amount = 1) returns Emitter
+        return this.set(VX_LIT, amount)
+    end
+    # Fades particles out over this distance as they near a surface behind them, so they
+    # never show hard edges where they cut into the ground (with effects on).
+    function soft(double distance) returns Emitter
+        return this.set(VX_SOFT, distance)
+    end
+    # Bends the picture behind instead of drawing color: heat haze, shockwaves, portals (with
+    # effects on).
+    function distort(double strength = 1) returns Emitter
+        return this.set(VX_DISTORT, strength)
+    end
+    # Sizes: each particle's at random between `min` and `max`, then times `sizes` over life.
+    function size(double min, double max = -1) returns Emitter
+        return this.pair(VX_SIZE, min, max)
+    end
+    # Size over each particle's life, as multipliers, evenly spaced (smoothly between).
+    function sizes(double[] curve, double[] times = []) returns Emitter
+        this.size_keys = []
+        for i, k in curve do
+            this.size_keys.push(times[i] if i < times.length else double(i) / double(math.max(curve.length - 1, 1)))
+            this.size_keys.push(k)
+        end
+        this.colors_dirty = true
+        return this
+    end
+    # Width over height of each particle.
+    function aspect(double ratio) returns Emitter
+        return this.set(VX_ASPECT, ratio)
+    end
+    # Turns each particle by between `min` and `max` degrees a second, from a random angle
+    # unless `random_angle` is false.
+    function spin(double min, double max = -1000000, bool random_angle = true) returns Emitter
+        this.pair(VX_SPIN, min, max if max > -1000000 else min)
+        return this.set(VX_RANDOM_ANGLE, 1.0 if random_angle else 0.0)
+    end
+    # Which way particles face: "camera" (the default), "velocity" (stretched along their
+    # motion), "ground" (flat, facing up: ripples and shockwaves), "upright" (facing the camera
+    # but standing up: flames), or "emitter" (in the plane across the emitter's up: portals).
+    function facing(string way) returns Emitter
+        var index = FACINGS.index_of(way)
+        if index < 0 do
+            throw ValueError("particles face 'camera', 'velocity', 'ground', 'upright', or 'emitter', not '{way}'")
+        end
+        return this.set(VX_FACING, double(index))
+    end
+    # Stretches particles along their motion by `amount` seconds of it (sparks, rain, streaks).
+    function stretch(double amount) returns Emitter
+        this.set(VX_FACING, 1)
+        return this.set(VX_STRETCH, amount)
+    end
+    # Leaves a ribbon behind each particle: `points` long, through where it was over the last
+    # `seconds`, `width` times its size (fireworks, magic missiles, comets).
+    function trail(int points = 10, double seconds = 0.25, double width = 1) returns Emitter
+        this.s[VX_TRAIL] = double(math.clamp(points, 0, 32))
+        this.s[VX_TRAIL + 1] = seconds
+        this.s[VX_TRAIL + 2] = width
+        this.dirty = true
+        return this
+    end
+    # Whether see-through particles are drawn far to near (on by default; off is faster).
+    function sorted(bool on) returns Emitter
+        return this.set(VX_SORT, 1.0 if on else 0.0)
+    end
+
+    # --- Where they start
+    function point() returns Emitter
+        return this.set(VX_SHAPE, 0)
+    end
+    # Inside a sphere (or on its surface).
+    function sphere(double radius, bool surface = false) returns Emitter
+        this.s[VX_SHAPE_SIZE] = radius
+        this.s[VX_SHAPE_SIZE + 1] = radius
+        this.s[VX_SHAPE_SIZE + 2] = radius
+        this.s[VX_SURFACE] = 1.0 if surface else 0.0
+        return this.set(VX_SHAPE, 1)
+    end
+    function ellipsoid(vector3 radii, bool surface = false) returns Emitter
+        this.s[VX_SHAPE_SIZE] = radii.x
+        this.s[VX_SHAPE_SIZE + 1] = radii.y
+        this.s[VX_SHAPE_SIZE + 2] = radii.z
+        this.s[VX_SURFACE] = 1.0 if surface else 0.0
+        return this.set(VX_SHAPE, 1)
+    end
+    # The upper half of a sphere.
+    function hemisphere(double radius, bool surface = false) returns Emitter
+        this.sphere(radius, surface)
+        return this.set(VX_SHAPE, 5)
+    end
+    # Inside a box (or on its faces) of this size, centered.
+    function box(vector3 size, bool surface = false) returns Emitter
+        this.s[VX_SHAPE_SIZE] = size.x / 2
+        this.s[VX_SHAPE_SIZE + 1] = size.y / 2
+        this.s[VX_SHAPE_SIZE + 2] = size.z / 2
+        this.s[VX_SURFACE] = 1.0 if surface else 0.0
+        return this.set(VX_SHAPE, 2)
+    end
+    # On a disc across the emitter's up (on its rim when `edge`), `thickness` deep.
+    function disc(double radius, bool edge = false, double thickness = 0) returns Emitter
+        this.s[VX_SHAPE_SIZE] = radius
+        this.s[VX_SHAPE_SIZE + 1] = thickness / 2
+        this.s[VX_SHAPE_SIZE + 2] = radius
+        this.s[VX_SURFACE] = 1.0 if edge else 0.0
+        return this.set(VX_SHAPE, 3)
+    end
+    function ring(double radius) returns Emitter
+        return this.disc(radius, true)
+    end
+    # Along a line across the emitter's x, `length` long.
+    function line(double length) returns Emitter
+        this.s[VX_SHAPE_SIZE] = length
+        return this.set(VX_SHAPE, 4)
+    end
+
+    # --- How many
+    # Particles a second while spawning, plus `per_unit` for each unit the emitter moves
+    # (trails of dust behind runners, smoke behind rockets).
+    function rate(double per_second, double per_unit = 0) returns Emitter
+        this.s[VX_RATE] = per_second
+        this.s[VX_PER_UNIT] = per_unit
+        this.dirty = true
+        return this
+    end
+    # The most alive at once.
+    function limit(int count) returns Emitter
+        return this.set(VX_LIMIT, double(math.max(count, 1)))
+    end
+    # How long each lives, in seconds, at random between `min` and `max`.
+    function life(double min, double max = -1) returns Emitter
+        return this.pair(VX_LIFE, min, max)
+    end
+    # Keeps particles in the emitter's space: they move along with it (auras, shields, a glow
+    # held in a hand).
+    function local(bool on = true) returns Emitter
+        return this.set(VX_LOCAL, 1.0 if on else 0.0)
+    end
+    # Fixes the random numbers, so an effect plays the same each time.
+    function seed(int value) returns Emitter
+        return this.set(VX_SEED, double(value))
+    end
+
+    # --- How they move
+    function speed(double min, double max = -1) returns Emitter
+        return this.pair(VX_SPEED, min, max)
+    end
+    # Which way they set off (in the emitter's space: +y is its up), within a cone `spread`
+    # degrees across (360: every way).
+    function direction(vector3 way, double spread = 0) returns Emitter
+        this.s[VX_DIRECTION] = way.x
+        this.s[VX_DIRECTION + 1] = way.y
+        this.s[VX_DIRECTION + 2] = way.z
+        this.s[VX_RADIAL] = 0
+        return this.set(VX_SPREAD, spread)
+    end
+    function spread(double degrees) returns Emitter
+        return this.set(VX_SPREAD, degrees)
+    end
+    # Sets off away from the shape's center (explosions, rings of dust).
+    function outward(bool on = true) returns Emitter
+        return this.set(VX_RADIAL, 1.0 if on else 0.0)
+    end
+    # Takes this much of the emitter's own velocity (smoke from a moving car, sparks from a
+    # sword).
+    function inherit(double amount) returns Emitter
+        return this.set(VX_INHERIT, amount)
+    end
+    function gravity(vector3 pull) returns Emitter
+        this.s[VX_GRAVITY] = pull.x
+        this.s[VX_GRAVITY + 1] = pull.y
+        return this.set(VX_GRAVITY + 2, pull.z)
+    end
+    # Falls (gravity downward) or rises (hot air, bubbles), in units a second each second.
+    function falls(double strength = 9.8) returns Emitter
+        return this.gravity(vector3(0, -strength, 0))
+    end
+    function rises(double strength = 1) returns Emitter
+        return this.gravity(vector3(0, strength, 0))
+    end
+    # How quickly they slow in the air (0 none; 1 loses about two thirds a second).
+    function drag(double amount) returns Emitter
+        return this.set(VX_DRAG, amount)
+    end
+    # Swirling noise that pushes them about without bunching them up (smoke, embers, snow):
+    # how hard, how large its swirls are, and how fast it changes.
+    function turbulence(double strength, double size = 1, double change = 0.5) returns Emitter
+        this.s[VX_TURBULENCE] = strength
+        this.s[VX_TURBULENCE + 1] = size
+        this.s[VX_TURBULENCE + 2] = change
+        this.dirty = true
+        return this
+    end
+    # Circles them around the emitter's up axis (tornadoes, portals, auras), and pulls them
+    # toward it (negative pushes away).
+    function swirl(double strength, double pull = 0) returns Emitter
+        this.s[VX_VORTEX] = strength
+        return this.set(VX_ATTRACT, pull)
+    end
+    # Bounces them off level ground at height `y` (in the world), keeping `bounce` of their
+    # speed into it and losing `friction` of their speed along it; `die` ends them there.
+    # In a Vfx, `y` is above where the effect plays (unless the Vfx sets a ground()).
+    function floor(double y = 0, double bounce = 0.3, double friction = 0.2, bool die = false) returns Emitter
+        this.floor_base = y
+        this.s[VX_FLOOR] = 1
+        this.s[VX_FLOOR + 1] = y
+        this.s[VX_FLOOR + 2] = bounce
+        this.s[VX_FLOOR + 3] = friction
+        this.s[VX_FLOOR + 4] = 1.0 if die else 0.0
+        this.dirty = true
+        return this
+    end
+    # Moves the floor (when it has one) to height `y`.
+    function floor_height(double y) returns Emitter
+        this.floor_base = y
+        return this.set(VX_FLOOR + 1, y)
+    end
+    # Puts the floor (when it has one) at its height above `base` (how a Vfx keeps floors
+    # under where it plays).
+    function floor_above(double base)
+        var y = base + this.floor_base
+        if this.s[VX_FLOOR] > 0.5 and this.s[VX_FLOOR + 1] != y do
+            this.s[VX_FLOOR + 1] = y
+            this.dirty = true
+        end
+    end
+    # Bounces them off a collision World instead (or as well): walls, stairs, rocks.
+    function collide(World world, double bounce = 0.3, double friction = 0.2, bool die = false) returns Emitter
+        this.s[VX_WORLD] = double(world.id)
+        this.s[VX_FLOOR + 2] = bounce
+        this.s[VX_FLOOR + 3] = friction
+        this.s[VX_FLOOR + 4] = 1.0 if die else 0.0
+        this.dirty = true
+        return this
+    end
+    # When a particle ends (or hits something), `count` particles of another emitter start
+    # where it was: fireworks that burst, rain that splashes, debris that kicks up dust.
+    function on_death(Emitter other, int count = 1) returns Emitter
+        this.death_target = other
+        this.s[VX_DEATH] = double(other.id)
+        return this.set(VX_DEATH + 1, double(count))
+    end
+    function on_hit(Emitter other, int count = 1) returns Emitter
+        this.hit_target = other
+        this.s[VX_HIT] = double(other.id)
+        return this.set(VX_HIT + 1, double(count))
+    end
+    # Scales its lengths: shape, sizes, speeds, gravity, and swirls (presets of other sizes).
+    function scaled(double factor) returns Emitter
+        for i in [VX_SHAPE_SIZE, VX_SHAPE_SIZE + 1, VX_SHAPE_SIZE + 2, VX_SPEED, VX_SPEED + 1,
+                VX_GRAVITY, VX_GRAVITY + 1, VX_GRAVITY + 2, VX_TURBULENCE, VX_TURBULENCE + 1,
+                VX_VORTEX, VX_ATTRACT, VX_SIZE, VX_SIZE + 1] do
+            this.s[i] = this.s[i] * factor
+        end
+        this.s[VX_PER_UNIT] = this.s[VX_PER_UNIT] / math.max(factor, 1e-9)
+        this.dirty = true
+        return this
+    end
+    # For 2D: drawn by draw_2d() with a unit `pixels` long, +y up on the screen (so falling
+    # things fall down it). Place it with place_2d().
+    function flat(double pixels) returns Emitter
+        this.pixels = pixels
+        this.s[VX_LIT] = 0
+        this.dirty = true
+        return this
+    end
+
+    # --- Using it
+    # Puts the emitter at a point with its up (+y) turned toward `up`. Between updates it
+    # moves smoothly: what it emits on the way fills the path, and particles can inherit its
+    # velocity.
+    function place(vector3 position, vector3 up = <vector3 0 1 0>)
+        this.where = vfx_orient(position, up)
+        this.moved = true
+    end
+    function place_matrix(Mat4 placement)
+        this.where = placement
+        this.moved = true
+    end
+    # Moves it without filling the way between.
+    function teleport(vector3 position, vector3 up = <vector3 0 1 0>)
+        this.place(position, up)
+        this.jump = true
+    end
+    # For a flat() emitter: a point on the screen, in pixels.
+    function place_2d(vector2 point, double degrees = 0)
+        var k = math.max(this.pixels, 1e-9)
+        var up = vector3(math.sin(degrees * math.PI / 180), math.cos(degrees * math.PI / 180), 0)
+        this.place(vector3(point.x / k, -point.y / k, 0), up)
+    end
+    function position() returns vector3
+        return this.where.transform_point(vector3())
+    end
+    private function sync(double dt) returns void
+        # what its particles turn into must be ready to receive them
+        var death = this.death_target
+        if death != null and death != this do
+            death.sync(0)
+        end
+        var hit = this.hit_target
+        if hit != null and hit != this do
+            hit.sync(0)
+        end
+        if this.colors_dirty do
+            nat.ap_vfx_colors(this.id, 0, this.keys, this.keys.length)
+            nat.ap_vfx_colors(this.id, 1, this.keys2, this.keys2.length)
+            nat.ap_vfx_sizes(this.id, this.size_keys, this.size_keys.length)
+            this.colors_dirty = false
+        end
+        if this.dirty do
+            nat.ap_vfx_settings(this.id, this.s, this.s.length)
+            this.dirty = false
+        end
+        if this.moved do
+            nat.ap_vfx_place(this.id, this.where, this.jump, dt)
+            this.jump = false
+            this.moved = false
+        end
+    end
+    # Emits `count` particles now, from its shape.
+    function emit(int count)
+        this.sync(0)
+        nat.ap_vfx_emit(this.id, count)
+    end
+    # Emits `count` particles at a point in the world (its shape ignored).
+    function emit_at(vector3 point, int count = 1)
+        this.sync(0)
+        nat.ap_vfx_emit_at(this.id, count, point.x, point.y, point.z)
+    end
+    # Moves the particles on by `dt` seconds (delta() unless given) and emits at its rate.
+    function update(double dt = -1)
+        var h = dt if dt >= 0 else delta()
+        if not this.moved do
+            # standing still: what it was is what it is
+            this.moved = true
+        end
+        this.sync(h)
+        nat.ap_vfx_update(this.id, h, this.spawning)
+    end
+    # Draws the particles in 3D (between begin_3d and end_3d, after solid things).
+    function draw()
+        var m = this.shape_mesh
+        if m != null do
+            nat.ap_vfx_draw_mesh(this.id, m.id, material_id(this.shape_material))
+            return
+        end
+        if this.image == null do
+            this.image = vfx_sprite(this.sprite_name)
+        end
+        var t = this.image otherwise vfx_sprite("glow")
+        nat.ap_vfx_texture(this.id, t.id)
+        nat.ap_vfx_draw(this.id)
+    end
+    # Draws the particles in 2D (a flat() emitter; or 3D units drawn `pixels` long).
+    function draw_2d(double pixels = 0)
+        if this.image == null do
+            this.image = vfx_sprite(this.sprite_name)
+        end
+        var t = this.image otherwise vfx_sprite("glow")
+        nat.ap_vfx_texture(this.id, t.id)
+        nat.ap_vfx_draw2d(this.id, pixels if pixels > 0 else math.max(this.pixels, 1.0))
+    end
+    # How many particles are alive.
+    function count() returns int
+        return nat.ap_vfx_count(this.id)
+    end
+    # Particle `index`'s position in the world (for gameplay: what the flames touch).
+    function particle(int index) returns vector3?
+        if not nat.ap_vfx_particle(this.id, index) do
+            return null
+        end
+        return vector3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
+    end
+    function clear()
+        nat.ap_vfx_clear(this.id)
+    end
+end
+
+private class VfxPart
+    Emitter emitter
+    double delay
+    double duration
+    int burst
+    vector3 offset
+    bool started = false
+end
+
+# A visual effect: emitters that play together (each after its own delay, for its own time,
+# with its own burst, at its own offset), a light that flickers and fades with it, and a shake
+# of the camera. Make your own, or start from the presets of `ap.vfx` (fire, explosion,
+# magic, portal, rain, ...) and change them.
+#
+#     var boom = ap.Vfx().shake(8)
+#     boom.add(flash, 0, 0, 1).add(fireball, 0, 0, 30).add(smoke, 0.1, 0, 20)
+#     boom.light(ap.Color(255, 170, 80), 12, 3, 0, 0.6)
+#     ap.vfx.play(boom, point)        # or place(), update(), and draw() it yourself
+class Vfx
+    string name = ""
+    vector3 position = vector3()
+    vector3 up = <vector3 0 1 0>
+    # Seconds since it started.
+    double time = 0
+    # Whether its emitters emit (stop() ends that; what is in the air finishes).
+    bool playing = true
+    private VfxPart[] parts = []
+    private Color light_color = WHITE
+    private double light_range = 0
+    private double light_strength = 1
+    private double light_flicker = 0
+    private double light_duration = -1
+    private vector3 light_offset = vector3()
+    private int light_slot = -1
+    private double light_level = 0
+    private double shake_strength = 0
+    private int shake_ticks = 0
+    private bool shaken = false
+    private double pixels = 0
+    private double stopped_at = -1
+    private double? ground_y = null
+    private int light_owner = 0
+
+    constructor(string name = "")
+        this.name = name
+    end
+    destructor
+        this.release_light()
+    end
+    # Adds an emitter: it starts `delay` seconds in, emits `burst` particles then, and keeps
+    # emitting at its rate for `duration` seconds (-1: for as long as the effect plays; 0:
+    # only the burst), from `offset` (in the effect's space: +y is its up).
+    function add(Emitter emitter, double delay = 0, double duration = -1, int burst = 0,
+            vector3 offset = vector3()) returns Vfx
+        this.parts.push(VfxPart(emitter, delay, duration, burst, offset))
+        if this.pixels > 0 do
+            emitter.flat(this.pixels)
+        end
+        return this
+    end
+    # A point light that comes with it: its color, reach, and brightness (above 1 with effects
+    # on), how much it flickers (0 to 1), and how long it fades out over (-1: lasts while it
+    # plays). Lights use the point lights in `ap.vfx.light_slots`.
+    function light(Color color, double range = 6, double strength = 1, double flicker = 0,
+            double duration = -1, vector3 offset = <vector3 0 0.3 0>) returns Vfx
+        this.light_color = color
+        this.light_range = range
+        this.light_strength = strength
+        this.light_flicker = flicker
+        this.light_duration = duration
+        this.light_offset = offset
+        return this
+    end
+    # Shakes the camera when it starts (see shake()).
+    function shake(double strength, int ticks = 14) returns Vfx
+        this.shake_strength = strength
+        this.shake_ticks = ticks
+        return this
+    end
+    # Its emitters, in the order added (to change them).
+    function emitters() returns Emitter[]
+        Emitter[] all = []
+        for p in this.parts do
+            all.push(p.emitter)
+        end
+        return all
+    end
+    # Puts the floor every emitter bounces or stops on at height `y` in the world (by default
+    # it is level with where the effect plays).
+    function ground(double y) returns Vfx
+        this.ground_y = y
+        return this
+    end
+    # For 2D: every emitter drawn by draw_2d() with a unit `pixels` long (no light).
+    function flat(double pixels) returns Vfx
+        this.pixels = pixels
+        for p in this.parts do
+            p.emitter.flat(pixels)
+        end
+        this.light_range = 0
+        return this
+    end
+    function place(vector3 position, vector3 up = <vector3 0 1 0>)
+        this.position = position
+        this.up = up
+    end
+    # For a flat() effect: where on the screen, in pixels, turned `degrees` clockwise.
+    function place_2d(vector2 point, double degrees = 0)
+        var k = math.max(this.pixels, 1e-9)
+        this.position = vector3(point.x / k, -point.y / k, 0)
+        this.up = vector3(math.sin(degrees * math.PI / 180), math.cos(degrees * math.PI / 180), 0)
+    end
+    # Runs it ahead by `seconds` (in steps of a thirtieth), so a fire or a column of smoke is
+    # already going when the scene starts.
+    function warm(double seconds)
+        var steps = int(seconds * 30)
+        for i in 0..<steps do
+            this.update(1.0 / 30)
+        end
+    end
+    # Starts it again from the beginning (what is in the air stays).
+    function restart()
+        this.time = 0
+        this.playing = true
+        this.shaken = false
+        this.stopped_at = -1
+        for p in this.parts do
+            p.started = false
+        end
+    end
+    # Stops emitting; particles in the air live out their lives, and the light fades.
+    function stop()
+        if this.playing do
+            this.stopped_at = this.time
+        end
+        this.playing = false
+    end
+    # Moves it on by `dt` seconds (delta() unless given).
+    function update(double dt = -1)
+        var h = dt if dt >= 0 else delta()
+        this.time += h
+        var frame = vfx_orient(this.position, this.up)
+        if not this.shaken and this.shake_strength > 0 do
+            shake(this.shake_strength, this.shake_ticks)
+            this.shaken = true
+        end
+        var base = this.ground_y otherwise this.position.y
+        for p in this.parts do
+            var e = p.emitter
+            var local = this.time - p.delay
+            e.floor_above(base)
+            e.place_matrix(frame * Mat4.translation(p.offset))
+            if local >= 0 and not p.started do
+                p.started = true
+                if this.playing and p.burst > 0 do
+                    e.emit(p.burst)
+                end
+            end
+            e.spawning = this.playing and local >= 0 and (p.duration < 0 or local < p.duration)
+            e.update(h)
+        end
+        this.update_light(frame)
+    end
+    private function update_light(Mat4 frame)
+        if this.light_range <= 0 or this.pixels > 0 do
+            return
+        end
+        var level = 1.0
+        if this.light_duration > 0 do
+            var t = this.time / this.light_duration
+            level = 0.0 if t >= 1 else (1 - t) * (1 - t)
+        else if this.stopped_at >= 0 do
+            level = math.max(0.0, 1 - (this.time - this.stopped_at) / 0.6)
+        end
+        if level > 0 and this.light_flicker > 0 do
+            var n = noise(vector3(this.time * 9, 0.5, 1.5), 3) * 0.5 + noise(vector3(this.time * 23, 2.5, 0.5), 5) * 0.3
+            level *= math.max(0.0, 1 - this.light_flicker * (0.5 + n))
+        end
+        this.light_level = level
+        if level <= 0.001 do
+            this.release_light()
+            return
+        end
+        if this.light_owner == 0 do
+            this.light_owner = nat.ap_vfx_light_owner()
+        end
+        # brief, bright lights (flashes) win a light over steady ones (torches)
+        var priority = this.light_strength * level * (3.0 if this.light_duration > 0 else 1.0)
+        this.light_slot = vfx.take_light(this.light_owner, priority)
+        if this.light_slot < 0 do
+            return
+        end
+        var at = frame.transform_point(this.light_offset)
+        var k = level * this.light_strength / 255
+        nat.ap_light_glow(this.light_slot, at.x, at.y, at.z, double(this.light_color.r) * k,
+            double(this.light_color.g) * k, double(this.light_color.b) * k, this.light_range)
+    end
+    private function release_light()
+        if this.light_slot >= 0 do
+            nat.ap_vfx_light_give(this.light_slot, this.light_owner)
+            this.light_slot = -1
+        end
+    end
+    # Draws it in 3D (after solid things).
+    function draw()
+        for p in this.parts do
+            p.emitter.draw()
+        end
+    end
+    # Draws a flat() effect in 2D.
+    function draw_2d()
+        for p in this.parts do
+            p.emitter.draw_2d()
+        end
+    end
+    # How many particles it has alive.
+    function count() returns int
+        var n = 0
+        for p in this.parts do
+            n += p.emitter.count()
+        end
+        return n
+    end
+    # Whether it is over: nothing left to emit, nothing alive, and its light out. An effect
+    # with an emitter that lasts while it plays is over only after stop().
+    function finished() returns bool
+        if this.playing do
+            for p in this.parts do
+                if p.duration < 0 or this.time < p.delay + p.duration do
+                    return false
+                end
+            end
+        end
+        if this.light_range > 0 and this.light_level > 0.001 and this.pixels <= 0 do
+            return false
+        end
+        return this.count() == 0
+    end
+    # Frees its emitters and its light.
+    function free()
+        this.release_light()
+        for p in this.parts do
+            p.emitter.free()
+        end
+        this.parts = []
+    end
+end
+
+# A ribbon that follows something moving: the swing of a sword (a blade: the strip between its
+# base and tip), the path of a thrown knife, a dashing hero, a comet. It fades out behind.
+#
+#     var swing = ap.vfx.slash(ap.Color(150, 200, 255))
+#     ...
+#     swing.add_blade(hero.position("hand_r"), hero.position("hand_r", <vector3 0 0.9 0>))
+#     swing.update()
+#     swing.draw()          # in 3D, after solid things
+class Trail
+    readonly int id
+    # How long a point lasts, how wide the ribbon is (not for blades), how it narrows to its
+    # end (1 not at all, 0 to a point).
+    double life = 0.25
+    double width = 0.15
+    double taper = 0
+    double glow = 1
+    double brightness = 2
+    double lit = 0
+    double soft = 0.1
+    # How far the head moves before a new point is kept, and how smoothly points join.
+    double spacing = 0.02
+    int smoothness = 4
+    string sprite = "trail"
+    private double[] keys = []
+    private bool keys_dirty = true
+    private int session = 0
+
+    constructor(double life = 0.25, double width = 0.15)
+        this.id = nat.ap_trail_new()
+        this.session = nat.ap_session()
+        this.life = life
+        this.width = width
+        this.keys = vfx_keys([WHITE, Color(255, 255, 255, 0)], [], [])
+    end
+    destructor
+        this.free()
+    end
+    function free()
+        if this.session != 0 and this.session == nat.ap_session() do
+            nat.ap_trail_free(this.id)
+        end
+        this.session = 0
+    end
+    # Colors from the head (newest) to the end, with brightness at each.
+    function colors(Color[] colors, double[] times = [], double[] brightness = []) returns Trail
+        this.keys = vfx_keys(colors, times, brightness)
+        this.keys_dirty = true
+        return this
+    end
+    # The head is now at `point`.
+    function add(vector3 point)
+        nat.ap_trail_add(this.id, point.x, point.y, point.z, 0, 0, 0)
+    end
+    # For a blade: the strip from `base` to `tip` swept along.
+    function add_blade(vector3 base, vector3 tip)
+        nat.ap_trail_add(this.id, base.x, base.y, base.z, tip.x, tip.y, tip.z)
+    end
+    function update(double dt = -1)
+        nat.ap_trail_update(this.id, dt if dt >= 0 else delta())
+    end
+    function clear()
+        nat.ap_trail_clear(this.id)
+    end
+    function count() returns int
+        return nat.ap_trail_count(this.id)
+    end
+    private function send(bool blade)
+        if this.keys_dirty do
+            nat.ap_trail_colors(this.id, this.keys, this.keys.length)
+            this.keys_dirty = false
+        end
+        nat.ap_trail_settings(this.id, [this.life, this.width, 1.0 if blade else 0.0, this.glow,
+            this.brightness, this.lit, this.soft, this.spacing, this.taper, double(this.smoothness)], 10)
+        nat.ap_trail_texture(this.id, vfx_sprite(this.sprite).id)
+    end
+    # Draws it in 3D as a ribbon facing the camera.
+    function draw()
+        this.send(false)
+        nat.ap_trail_draw(this.id)
+    end
+    # Draws it as a blade's sweep (points added with add_blade).
+    function draw_blade()
+        this.send(true)
+        nat.ap_trail_draw(this.id)
+    end
+end
+
+# Lightning between two points: a jagged, forking bolt that re-forms as it flickers, lighting
+# its surroundings while it lasts.
+#
+#     var bolt = ap.Lightning(cloud, ground)
+#     bolt.strike(0.5)
+#     ...
+#     bolt.update()
+#     bolt.draw()
+class Lightning
+    vector3 from
+    vector3 to
+    Color color = Color(170, 195, 255)
+    double width = 0.05
+    # How far it strays sideways (a fraction of its length), and how many forks it has.
+    double jag = 0.32
+    int branches = 3
+    double brightness = 4
+    # Seconds between new shapes.
+    double flicker = 0.05
+    # How far it lights (0: no light).
+    double range = 12
+    private double left = 0
+    private double clock = 0
+    private int seed = 1
+    private int light_slot = -1
+    private int light_owner = 0
+    private bool forever = false
+
+    constructor(vector3 from, vector3 to)
+        this.from = from
+        this.to = to
+    end
+    destructor
+        this.release()
+    end
+    # Strikes for `seconds` (flickering out), or until calm() when `seconds` is negative.
+    function strike(double seconds = 0.4)
+        this.forever = seconds < 0
+        this.left = seconds
+        this.clock = 0
+    end
+    function calm()
+        this.forever = false
+        this.left = 0
+    end
+    function active() returns bool
+        return this.forever or this.left > 0
+    end
+    private function release()
+        if this.light_slot >= 0 do
+            nat.ap_vfx_light_give(this.light_slot, this.light_owner)
+            this.light_slot = -1
+        end
+    end
+    function update(double dt = -1)
+        var h = dt if dt >= 0 else delta()
+        if not this.forever do
+            this.left -= h
+        end
+        this.clock -= h
+        if this.clock <= 0 do
+            this.seed += 1
+            this.clock = this.flicker * (0.6 + noise(vector3(double(this.seed) * 0.37, 0.2, 0.7), 1) * 0.8 + 0.4)
+        end
+        if not this.active() or this.range <= 0 do
+            this.release()
+            return
+        end
+        if this.light_owner == 0 do
+            this.light_owner = nat.ap_vfx_light_owner()
+        end
+        this.light_slot = vfx.take_light(this.light_owner, this.brightness * 3)
+        if this.light_slot >= 0 do
+            var at = (this.from + this.to) * 0.5
+            var k = this.brightness * 0.6 * (0.6 + 0.4 * math.abs(math.sin(double(this.seed) * 2.3))) / 255
+            nat.ap_light_glow(this.light_slot, at.x, at.y, at.z, double(this.color.r) * k,
+                double(this.color.g) * k, double(this.color.b) * k, this.range)
+        end
+    end
+    function draw()
+        if not this.active() do
+            return
+        end
+        var fade = 1.0 if this.forever else math.clamp(this.left / 0.15, 0.0, 1.0)
+        nat.ap_vfx_bolt(this.from.x, this.from.y, this.from.z, this.to.x, this.to.y, this.to.z,
+            this.seed, this.jag, this.branches, this.width, double(this.color.r) / 255,
+            double(this.color.g) / 255, double(this.color.b) / 255, this.brightness * fade,
+            vfx_sprite("glow").id)
+    end
+end
+
+# Plays effects and makes ready-made ones: `ap.vfx`.
+#
+#     ap.vfx.play(ap.vfx.explosion(), point)          # plays once, then frees itself
+#     var campfire = ap.vfx.campfire()                # or keep one and run it yourself
+#     campfire.place(<vector3 0 0 0>)
+#     while ap.frame() do
+#         ap.vfx.update()
+#         campfire.update()
+#         ap.scene_3d(camera, function()
+#             ...                                       # solid things first
+#             campfire.draw()
+#             ap.vfx.draw()
+#         end)
+#     end
+#
+# Every preset is an ordinary Vfx of ordinary Emitters: change any of them (`emitters()`), or
+# read them as recipes for your own. Sizes scale an effect; `up` (when played) turns it (hit
+# sparks fly out of a wall along its normal, a muzzle flash along the barrel).
+class VfxPlayer
+    # The point lights (0 to 7) effects may light the scene with. When more effects want a
+    # light than there are, the brightest and briefest get them.
+    int[] light_slots = [4, 5, 6, 7]
+    private Vfx[] playing = []
+
+    # Plays an effect at a point until it is over, then frees it.
+    function play(Vfx effect, vector3 position, vector3 up = <vector3 0 1 0>) returns Vfx
+        effect.place(position, up)
+        effect.restart()
+        this.playing.push(effect)
+        return effect
+    end
+    # Plays a flat() effect at a point on the screen.
+    function play_2d(Vfx effect, vector2 point, double degrees = 0) returns Vfx
+        effect.place_2d(point, degrees)
+        effect.restart()
+        this.playing.push(effect)
+        return effect
+    end
+    # Moves every playing effect on, freeing those that are over.
+    function update(double dt = -1)
+        var h = dt if dt >= 0 else delta()
+        Vfx[] still = []
+        for e in this.playing do
+            e.update(h)
+            if e.finished() do
+                e.free()
+            else do
+                still.push(e)
+            end
+        end
+        this.playing = still
+    end
+    function draw()
+        for e in this.playing do
+            e.draw()
+        end
+    end
+    function draw_2d()
+        for e in this.playing do
+            e.draw_2d()
+        end
+    end
+    # How many effects are playing, and their particles.
+    function count() returns int
+        return this.playing.length
+    end
+    function particles() returns int
+        var n = 0
+        for e in this.playing do
+            n += e.count()
+        end
+        return n
+    end
+    function clear()
+        for e in this.playing do
+            e.free()
+        end
+        this.playing = []
+    end
+    # A number that stands for something wanting a light.
+    function light_owner() returns int
+        return nat.ap_vfx_light_owner()
+    end
+    # The light `owner` may use, wanting it this much (call it each frame: a stronger want
+    # can take it away): its index, or -1.
+    function take_light(int owner, double priority = 1) returns int
+        var mask = 0
+        for slot in 0..<8 do
+            if this.light_slots.contains(slot) do
+                mask += [1, 2, 4, 8, 16, 32, 64, 128][slot]
+            end
+        end
+        return nat.ap_vfx_light_take(owner, priority, mask)
+    end
+    # Gives a light back (if `owner` still has it) and puts it out.
+    function give_light(int slot, int owner)
+        nat.ap_vfx_light_give(slot, owner)
+    end
+    # A sprite by name (see SPRITES).
+    function sprite(string kind) returns Texture
+        return vfx_sprite(kind)
+    end
+    # Draws one bolt of lightning now (in 3D); a new `seed` gives a new shape.
+    function bolt(vector3 from, vector3 to, Color color = Color(170, 195, 255), double width = 0.05,
+            int seed = 1, int branches = 3, double brightness = 4)
+        nat.ap_vfx_bolt(from.x, from.y, from.z, to.x, to.y, to.z, seed, 0.32, branches, width,
+            double(color.r) / 255, double(color.g) / 255, double(color.b) / 255, brightness,
+            vfx_sprite("glow").id)
+    end
+
+    # --- Fire and smoke
+    private function flames(double size) returns Emitter
+        var e = Emitter("fire").disc(0.14).rate(18).limit(80).life(0.6, 1.0).speed(0.2, 0.45)
+        e = e.direction(<vector3 0 1 0>, 15).rises(1.2).drag(1.4).turbulence(0.9, 0.6, 1.2)
+        e = e.size(0.5, 0.75).sizes([0.6, 1, 0.8, 0.35]).spin(-20, 20, false).facing("upright")
+        e = e.colors([Color(255, 230, 170, 0), Color(255, 205, 120), Color(255, 120, 40),
+            Color(190, 45, 15, 150), Color(80, 25, 10, 0)], [0, 0.1, 0.4, 0.75, 1],
+            [1.2, 1.1, 0.9, 0.7, 0.5])
+        return e.glow(0.7).soft(0.2).jitter(0.15).scaled(size)
+    end
+    private function fire_glow(double size) returns Emitter
+        var e = Emitter("glow").point().rate(7).life(0.5, 0.8).speed(0.1, 0.2).size(1.0, 1.3)
+        e = e.colors([Color(255, 150, 60, 0), Color(255, 130, 50, 70), Color(255, 90, 30, 0)])
+        return e.brightness(1.5).soft(0.4).scaled(size)
+    end
+    private function embers(double size, double rate) returns Emitter
+        var e = Emitter("dot").disc(0.22).rate(rate).limit(200).life(1.2, 2.6).speed(0.6, 1.6)
+        e = e.direction(<vector3 0 1 0>, 35).rises(0.6).drag(0.4).turbulence(2.4, 0.5, 0.8)
+        e = e.size(0.012, 0.024).stretch(0.02).colors([Color(255, 230, 150), Color(255, 140, 40),
+            Color(200, 50, 10, 0)]).brightness(7).soft(0)
+        return e.scaled(size)
+    end
+    private function smoke_emitter(double size, Color color) returns Emitter
+        var e = Emitter("smoke").disc(0.15).rate(7).limit(80).life(3.0, 4.5).speed(0.5, 0.9)
+        e = e.direction(<vector3 0 1 0>, 15).rises(0.45).drag(0.5).turbulence(0.5, 1.2, 0.4)
+        e = e.size(0.45, 0.65).sizes([0.6, 1.4, 2.4, 3.4]).spin(-25, 25)
+        e = e.colors([color.fade(0), color.fade(0.75), color.brightness(1.25).fade(0.4),
+            color.brightness(1.45).fade(0)], [0, 0.12, 0.6, 1]).frames("random")
+        return e.glow(0).lit(1).soft(0.5).scaled(size)
+    end
+    # Flames licking upward, with embers, a glow, and a flickering light.
+    function fire(double size = 1) returns Vfx
+        var fx = Vfx("fire").add(this.flames(size)).add(this.fire_glow(size), 0, -1, 0,
+            vector3(0, 0.25 * size, 0)).add(this.embers(size, 7))
+        return fx.light(Color(255, 140, 60), 5 * size, 1.4, 0.35, -1, vector3(0, 0.4 * size, 0))
+    end
+    # A column of smoke that drifts, swells, and thins out, lit by the scene.
+    function smoke(double size = 1, Color color = Color(80, 78, 76)) returns Vfx
+        return Vfx("smoke").add(this.smoke_emitter(size, color))
+    end
+    # A fire with smoke rising from it.
+    function campfire(double size = 1) returns Vfx
+        var fx = this.fire(size)
+        fx.name = "campfire"
+        return fx.add(this.smoke_emitter(size * 0.9, Color(70, 68, 66)), 0, -1, 0, vector3(0, 0.8 * size, 0))
+    end
+    # A small fire for the top of a torch.
+    function torch(double size = 1) returns Vfx
+        var fx = Vfx("torch").add(this.flames(size * 0.35)).add(this.fire_glow(size * 0.4), 0, -1, 0,
+            vector3(0, 0.1 * size, 0)).add(this.embers(size * 0.5, 3))
+        return fx.light(Color(255, 150, 70), 4.5 * size, 1.2, 0.3, -1, vector3(0, 0.2 * size, 0))
+    end
+    # Embers drifting up over an area `width` across.
+    function embers_area(double width = 6) returns Vfx
+        var e = this.embers(1, 12)
+        e = e.box(vector3(width, 0.2, width)).limit(400)
+        return Vfx("embers").add(e)
+    end
+
+    # --- Bangs
+    # A fireball with a flash, billowing smoke, sparks that bounce, debris that tumbles and
+    # kicks up dust, a shockwave along the ground and through the air, a light, and a shake.
+    function explosion(double size = 1) returns Vfx
+        var flash = Emitter("flare").point().limit(2).life(0.2).speed(0).size(3.6).sizes([0.7, 1, 0.4])
+        flash = flash.colors([Color(255, 250, 235), Color(255, 180, 90, 0)]).brightness(9).soft(0.3)
+        var ball = Emitter("smoke").sphere(0.35).outward().speed(2.5, 6).drag(4).rises(1.5)
+        ball = ball.life(0.8, 1.4).size(1.3, 2.0).sizes([0.5, 1.3, 1.8]).spin(-60, 60).frames("random")
+        ball = ball.colors([Color(255, 250, 225), Color(255, 190, 90), Color(240, 100, 30),
+            Color(90, 42, 26, 220), Color(40, 34, 30, 0)], [0, 0.12, 0.3, 0.55, 1], [7, 5, 3, 0.7, 0.4])
+        ball = ball.glow(0.55).soft(0.5).limit(60)
+        var smoke = Emitter("smoke").sphere(0.6).outward().speed(1, 2.6).drag(2.2).rises(0.7)
+        smoke = smoke.turbulence(0.6, 1.5, 0.4).life(3, 5).size(1.4, 2.1).sizes([0.6, 1.4, 2.3])
+        smoke = smoke.spin(-30, 30).frames("random").colors([Color(60, 54, 50, 0), Color(55, 50, 47, 215),
+            Color(85, 82, 80, 140), Color(110, 108, 106, 0)], [0, 0.06, 0.5, 1]).glow(0).lit(1).soft(0.6)
+        var sparks = Emitter("spark").sphere(0.2).outward().speed(5, 13).falls().drag(0.9)
+        sparks = sparks.life(0.5, 1.3).size(0.025, 0.05).stretch(0.045).colors([Color(255, 245, 210),
+            Color(255, 170, 70), Color(220, 70, 20, 0)]).brightness(8).floor(0, 0.35, 0.3).soft(0).limit(200)
+        var streaks = Emitter("glow").sphere(0.2).outward().speed(6, 10).falls().life(1.0, 1.8)
+        streaks = streaks.size(0.07).trail(10, 0.3, 0.6).colors([Color(255, 230, 170), Color(255, 140, 50),
+            Color(180, 50, 20, 0)]).brightness(6).soft(0).floor(0, 0.3, 0.3)
+        var dust = Emitter("cloud").point().life(0.8, 1.4).speed(0.3, 0.8).direction(<vector3 0 1 0>, 90)
+        dust = dust.drag(2).size(0.25, 0.4).sizes([0.5, 1.5]).colors([Color(110, 98, 84, 0),
+            Color(110, 98, 84, 150), Color(120, 110, 96, 0)], [0, 0.1, 1]).glow(0).lit(1).limit(80)
+        var debris = Emitter("shard").sphere(0.3).direction(<vector3 0 1 0>, 120).speed(4, 9).falls(12)
+        debris = debris.drag(0.3).floor(0, 0.3, 0.6).life(2.5, 3.5).size(0.08, 0.18).spin(-500, 500)
+        debris = debris.colors([Color(72, 62, 54), Color(72, 62, 54), Color(72, 62, 54, 0)], [0, 0.85, 1])
+        debris = debris.glow(0).lit(1).soft(0.05).on_hit(dust, 1).limit(40)
+        var ring = Emitter("ring").point().facing("ground").life(0.55).speed(0).size(1).sizes([0.3, 9])
+        ring = ring.colors([Color(255, 240, 220, 170), Color(255, 200, 150, 0)]).brightness(2).soft(0.3)
+        var wave = Emitter("ring").point().life(0.45).speed(0).size(1).sizes([0.5, 8]).distort(1.4)
+        wave = wave.colors([WHITE, Color(255, 255, 255, 0)]).glow(0)
+        var fx = Vfx("explosion").add(flash, 0, 0, 1).add(ball, 0, 0, 26).add(smoke, 0.05, 0, 18)
+        fx = fx.add(sparks, 0, 0, 70).add(streaks, 0, 0, 14).add(debris, 0, 0, 16).add(dust, 0, 0, 0)
+        fx = fx.add(ring, 0, 0, 1, <vector3 0 0.05 0>).add(wave, 0, 0, 1, <vector3 0 0.4 0>)
+        for e in fx.emitters() do
+            e.scaled(size)
+        end
+        fx = fx.light(Color(255, 170, 90), 14 * size, 4, 0, 0.8, vector3(0, 1 * size, 0))
+        return fx.shake(14 * size, 22)
+    end
+    # Sparks flying from a hit, out along `up` (a surface's normal), with a flash and a puff.
+    function sparks(Color color = Color(255, 190, 90), double size = 1) returns Vfx
+        var s = Emitter("spark").point().direction(<vector3 0 1 0>, 110).speed(3, 8).falls().drag(1.2)
+        s = s.life(0.25, 0.6).size(0.02, 0.035).stretch(0.035).colors([color.lerp(WHITE, 0.6), color,
+            color.fade(0)]).brightness(6).floor(0, 0.3, 0.3).soft(0)
+        var flash = Emitter("glow").point().life(0.09).speed(0).size(0.6).colors([color.lerp(WHITE, 0.5),
+            color.fade(0)]).brightness(6)
+        var star = Emitter("star").point().life(0.12).speed(0).size(0.5).colors([WHITE, color.fade(0)]).brightness(5)
+        var puff = Emitter("smoke").point().direction(<vector3 0 1 0>, 60).speed(0.3, 0.6).drag(2)
+        puff = puff.life(0.6, 1.0).size(0.12, 0.2).sizes([0.6, 1.6]).frames("random").colors([Color(90, 88, 86, 0),
+            Color(90, 88, 86, 110), Color(110, 108, 106, 0)], [0, 0.1, 1]).glow(0).lit(1)
+        var fx = Vfx("sparks").add(s, 0, 0, 26).add(flash, 0, 0, 1).add(star, 0, 0, 1).add(puff, 0, 0, 3)
+        for e in fx.emitters() do
+            e.scaled(size)
+        end
+        return fx.light(color, 4 * size, 2, 0, 0.15, vector3(0, 0.2 * size, 0))
+    end
+    # A muzzle flash out along `up` (the barrel), with a puff of smoke.
+    function muzzle_flash(double size = 1) returns Vfx
+        var flash = Emitter("flare").point().life(0.06).speed(0).size(0.5).colors([Color(255, 240, 200),
+            Color(255, 180, 80, 0)]).brightness(10)
+        var tongues = Emitter("glow").point().direction(<vector3 0 1 0>, 22).speed(6, 9).drag(25)
+        tongues = tongues.life(0.05, 0.08).size(0.12).stretch(0.15).colors([Color(255, 230, 160),
+            Color(255, 140, 50, 0)]).brightness(8)
+        var puff = Emitter("smoke").point().direction(<vector3 0 1 0>, 30).speed(0.5, 1.0).drag(2.5)
+        puff = puff.life(0.8, 1.2).size(0.1, 0.18).sizes([0.6, 2]).frames("random").colors([Color(120, 118, 116, 0),
+            Color(120, 118, 116, 90), Color(130, 128, 126, 0)], [0, 0.1, 1]).glow(0).lit(1)
+        var fx = Vfx("muzzle flash").add(flash, 0, 0, 1).add(tongues, 0, 0, 6).add(puff, 0, 0, 4)
+        for e in fx.emitters() do
+            e.scaled(size)
+        end
+        return fx.light(Color(255, 190, 110), 4 * size, 3, 0, 0.08, vector3(0, 0.1 * size, 0))
+    end
+    # A ring of force along the ground: a bright ring, a bend in the air, and dust thrown out.
+    function shockwave(Color color = Color(255, 235, 210), double size = 1) returns Vfx
+        var ring = Emitter("ring").point().facing("ground").life(0.6).speed(0).size(1).sizes([0.2, 8])
+        ring = ring.colors([color.fade(0.7), color.fade(0)]).brightness(2.5).soft(0.3)
+        var wave = Emitter("ring").point().facing("ground").life(0.5).speed(0).size(1).sizes([0.3, 8.5]).distort(1.6)
+        wave = wave.colors([WHITE, Color(255, 255, 255, 0)]).glow(0)
+        var dust = Emitter("cloud").ring(0.3).outward().spread(20).speed(3, 5).drag(3).life(0.8, 1.4)
+        dust = dust.size(0.4, 0.7).sizes([0.5, 1.6, 2]).colors([Color(140, 128, 110, 0), Color(140, 128, 110, 150),
+            Color(150, 140, 125, 0)], [0, 0.1, 1]).glow(0).lit(1).soft(0.4)
+        var fx = Vfx("shockwave").add(ring, 0, 0, 1, <vector3 0 0.05 0>).add(wave, 0, 0, 1, <vector3 0 0.1 0>)
+        fx = fx.add(dust, 0, 0, 30, <vector3 0 0.1 0>)
+        for e in fx.emitters() do
+            e.scaled(size)
+        end
+        return fx.shake(6 * size, 12)
+    end
+    # A puff of dust (a footstep, a landing, a skid).
+    function dust(double size = 1, Color color = Color(170, 150, 120)) returns Vfx
+        var e = Emitter("cloud").disc(0.12).outward().spread(40).speed(0.5, 1.2).drag(3).rises(0.15)
+        e = e.life(0.8, 1.4).size(0.2, 0.35).sizes([0.6, 1.4, 2]).spin(-40, 40).colors([color.fade(0),
+            color.fade(0.5), color.fade(0)], [0, 0.1, 1]).glow(0).lit(1).soft(0.2)
+        return Vfx("dust").add(e.scaled(size), 0, 0, 9, vector3(0, 0.05 * size, 0))
+    end
+    # Water thrown up and falling back, a ripple, and spray.
+    function splash(double size = 1) returns Vfx
+        var drops = Emitter("drop").disc(0.1).direction(<vector3 0 1 0>, 55).speed(2, 4.5).falls().drag(0.3)
+        drops = drops.life(0.5, 0.9).size(0.035, 0.06).stretch(0.02).colors([Color(225, 240, 255, 220),
+            Color(200, 225, 255, 0)]).glow(0.2).lit(0.6).floor(0, 0, 0, true)
+        var ripple = Emitter("ring").point().facing("ground").life(0.9, 1.2).speed(0).size(0.5).sizes([0.3, 2.2])
+        ripple = ripple.colors([Color(235, 245, 255, 130), Color(235, 245, 255, 0)]).glow(0.3).lit(0.5).soft(0.05)
+        var mist = Emitter("cloud").sphere(0.2).outward().speed(0.3, 0.6).drag(2).life(0.7, 1.0)
+        mist = mist.size(0.3, 0.5).colors([Color(240, 248, 255, 70), Color(240, 248, 255, 0)]).glow(0).lit(1)
+        var fx = Vfx("splash").add(drops, 0, 0, 26).add(ripple, 0, 0, 2, <vector3 0 0.02 0>).add(mist, 0, 0, 6)
+        for e in fx.emitters() do
+            e.scaled(size)
+        end
+        return fx
+    end
+
+    # --- Magic
+    # An aura of sparkles and wisps circling up, over a turning magic circle, with a light.
+    function magic(Color color = Color(160, 110, 255), double size = 1) returns Vfx
+        var motes = Emitter("star").ring(0.5).rate(26).speed(0.2, 0.5).direction(<vector3 0 1 0>, 10)
+        motes = motes.rises(0.3).swirl(2.2, 0.4).life(1.2, 2).size(0.05, 0.11).spin(-180, 180)
+        motes = motes.colors([Color(255, 255, 255, 0), WHITE, color, color.fade(0)], [0, 0.1, 0.45, 1]).brightness(5)
+        var wisps = Emitter("glow").disc(0.4).rate(6).life(1.5, 2.2).speed(0.3, 0.6).swirl(1.5)
+        wisps = wisps.turbulence(0.8).size(0.25, 0.45).colors([color.fade(0), color.fade(0.5), color.fade(0)]).brightness(2)
+        var circle = Emitter("rune").point().facing("ground").rate(0.7).limit(4).life(3).speed(0)
+        circle = circle.size(1.6).spin(25, 25).colors([color.fade(0), color, color, color.fade(0)],
+            [0, 0.25, 0.75, 1]).brightness(3).soft(0.05)
+        var fx = Vfx("magic").add(motes).add(wisps).add(circle, 0, -1, 1, <vector3 0 0.02 0>)
+        for e in fx.emitters() do
+            e.scaled(size)
+        end
+        return fx.light(color, 4 * size, 1.2, 0.15, -1, vector3(0, 0.6 * size, 0))
+    end
+    # A swirling portal across `up` (give it a level `up` to stand it upright), bending the
+    # view through it.
+    function portal(Color color = Color(90, 170, 255), double size = 1) returns Vfx
+        var swirl = Emitter("spark").ring(1.0).rate(140).limit(300).speed(0.05).swirl(5, 2.2)
+        swirl = swirl.life(0.8, 1.2).size(0.03, 0.06).stretch(0.08).colors([Color(255, 255, 255, 0),
+            WHITE, color, color.fade(0)], [0, 0.1, 0.5, 1]).brightness(3.5)
+        var core = Emitter("glow").point().facing("emitter").rate(4).life(1.2).speed(0).size(2.4)
+        core = core.spin(20, 40).colors([color.fade(0), color.fade(0.4), color.fade(0)]).brightness(0.7)
+        var rim = Emitter("ring").point().facing("emitter").rate(3).life(1.5).speed(0).size(2.1).sizes([0.95, 1.05])
+        rim = rim.colors([color.fade(0), color.fade(0.8), color.fade(0)]).brightness(1.6)
+        var bend = Emitter("cloud").point().facing("emitter").rate(3).life(1.4).speed(0).size(2.0).spin(-30, 30)
+        bend = bend.distort(1.2).colors([WHITE.fade(0), WHITE, WHITE.fade(0)]).glow(0)
+        var circle = Emitter("rune").point().facing("emitter").rate(0.6).limit(4).life(3.5).speed(0).size(2.8)
+        circle = circle.spin(30, 30).colors([color.fade(0), color.fade(0.7), color.fade(0.7), color.fade(0)], [0, 0.25, 0.75, 1]).brightness(1.4)
+        var fx = Vfx("portal").add(bend, 0, -1, 1).add(core, 0, -1, 1).add(circle, 0, -1, 1).add(rim, 0, -1, 1).add(swirl)
+        for e in fx.emitters() do
+            e.scaled(size)
+        end
+        return fx.light(color, 6 * size, 1.5, 0.1, -1, vector3(0, 0.3 * size, 0))
+    end
+    # Healing: sparkles rising in a column of light, a ring on the ground, a soft glow.
+    function heal(Color color = Color(110, 255, 150), double size = 1) returns Vfx
+        var rising = Emitter("star").disc(0.5).rate(40).speed(0.6, 1.4).direction(<vector3 0 1 0>, 5)
+        rising = rising.swirl(0.8).life(0.8, 1.3).size(0.05, 0.1).spin(-120, 120).colors([Color(255, 255, 255, 0),
+            WHITE, color, color.fade(0)], [0, 0.1, 0.4, 1]).brightness(5)
+        var column = Emitter("glow").point().facing("upright").aspect(0.35).spin(0, 0, false).life(1.1).speed(0).size(2.4)
+        column = column.colors([color.fade(0), color.fade(0.45), color.fade(0)]).brightness(2)
+        var ring = Emitter("ring").point().facing("ground").life(0.8).speed(0).size(1).sizes([0.4, 2.6])
+        ring = ring.colors([color.fade(0.8), color.fade(0)]).brightness(3)
+        var fx = Vfx("heal").add(rising, 0, 1.0).add(column, 0, 0, 1, <vector3 0 1 0>).add(ring, 0, 0, 1, <vector3 0 0.03 0>)
+        for e in fx.emitters() do
+            e.scaled(size)
+        end
+        return fx.light(color, 4 * size, 1.5, 0, 1.3, vector3(0, 1 * size, 0))
+    end
+    # A teleport: streaks shooting up, a flash, motes, and a ring.
+    function teleport(Color color = Color(140, 200, 255), double size = 1) returns Vfx
+        var streaks = Emitter("spark").ring(0.45).rate(140).speed(2, 5).direction(<vector3 0 1 0>, 2).drag(1)
+        streaks = streaks.life(0.4, 0.8).size(0.03).stretch(0.08).colors([WHITE, color, color.fade(0)]).brightness(7)
+        var flash = Emitter("flare").point().life(0.25).speed(0).size(3).colors([WHITE, color.fade(0)]).brightness(6)
+        var motes = Emitter("dot").sphere(0.5).outward().speed(0.5, 1.5).drag(2).life(0.6, 1.2).size(0.03)
+        motes = motes.colors([WHITE, color, color.fade(0)]).brightness(6)
+        var ring = Emitter("ring").point().facing("ground").life(0.6).speed(0).size(1).sizes([0.3, 3])
+        ring = ring.colors([color.fade(0.8), color.fade(0)]).brightness(3)
+        var fx = Vfx("teleport").add(streaks, 0, 0.6).add(flash, 0.1, 0, 1, <vector3 0 1 0>)
+        fx = fx.add(motes, 0.1, 0, 40, <vector3 0 1 0>).add(ring, 0, 0, 1, <vector3 0 0.03 0>)
+        for e in fx.emitters() do
+            e.scaled(size)
+        end
+        return fx.light(color, 6 * size, 3, 0, 0.8, vector3(0, 1 * size, 0))
+    end
+    # A poisonous cloud with bubbles rising through it.
+    function poison(Color color = Color(120, 220, 60), double size = 1) returns Vfx
+        var cloud = Emitter("smoke").disc(0.6).rate(9).life(2.5, 3.5).speed(0.1, 0.25).direction(<vector3 0 1 0>, 40)
+        cloud = cloud.turbulence(0.4).size(0.8, 1.2).sizes([0.6, 1.2, 1.7]).spin(-20, 20).frames("random")
+        cloud = cloud.colors([color.brightness(0.6).fade(0), color.brightness(0.6).fade(0.7),
+            color.brightness(0.7).fade(0)], [0, 0.2, 1]).glow(0.25).lit(0.7).brightness(1.4).soft(0.5)
+        var bubbles = Emitter("bubble").disc(0.5).rate(7).speed(0.3, 0.6).direction(<vector3 0 1 0>, 10)
+        bubbles = bubbles.life(1, 2).size(0.04, 0.09).turbulence(0.5).colors([color.lerp(WHITE, 0.5).fade(0.8),
+            color.lerp(WHITE, 0.5).fade(0)]).glow(0.4).lit(0.4).brightness(1.5)
+        var fx = Vfx("poison").add(cloud).add(bubbles)
+        for e in fx.emitters() do
+            e.scaled(size)
+        end
+        return fx.light(color, 3 * size, 0.6, 0.2, -1, vector3(0, 0.4 * size, 0))
+    end
+    # A firework: a rocket that climbs on a trail and bursts into stars that trail and fade.
+    function firework(Color color = Color(255, 90, 120), Color second = Color(255, 220, 120)) returns Vfx
+        var burst = Emitter("star").sphere(0.05).outward().speed(5, 8).drag(1.3).falls(2.5).life(1.3, 2.2)
+        burst = burst.size(0.06, 0.1).trail(8, 0.35, 0.8).colors([WHITE, color, color, color.fade(0)],
+            [0, 0.1, 0.6, 1]).variety([WHITE, second, second, second.fade(0)], [0, 0.1, 0.6, 1])
+        burst = burst.brightness(8).soft(0).limit(600)
+        var rocket = Emitter("glow").point().direction(<vector3 0 1 0>, 6).speed(17, 19).falls().life(1.1)
+        rocket = rocket.size(0.08).trail(14, 0.5, 0.6).colors([Color(255, 220, 160), Color(255, 160, 80)]).brightness(6)
+        rocket = rocket.soft(0).on_death(burst, 140)
+        return Vfx("firework").add(rocket, 0, 0, 1).add(burst, 0, 0, 0)
+    end
+
+    # --- Weather and atmosphere (place these where the camera is, each frame)
+    # Rain over an area `width` across, falling from 8 units above where it is placed and
+    # splashing there (place it at the ground under the camera each frame).
+    function rain(double width = 20, double amount = 1) returns Vfx
+        var splash = Emitter("ring").point().facing("ground").life(0.25, 0.35).speed(0).size(0.09).sizes([0.2, 1])
+        splash = splash.colors([Color(220, 230, 245, 110), Color(220, 230, 245, 0)]).glow(0.3).lit(0.5).limit(800).soft(0)
+        var drops = Emitter("spark").box(vector3(width, 0.2, width)).rate(1800 * amount).limit(6000)
+        drops = drops.direction(<vector3 0 -1 0>, 4).speed(13, 16).life(1.2).size(0.012).stretch(0.045)
+        drops = drops.colors([Color(190, 200, 220, 110)]).glow(0.15).lit(0.7).soft(0).floor(0, 0, 0, true)
+        drops = drops.on_hit(splash, 1).sorted(false)
+        return Vfx("rain").add(drops, 0, -1, 0, <vector3 0 8 0>).add(splash)
+    end
+    # Snow drifting down over an area `width` across, settling on the ground for a while.
+    function snow(double width = 20, double amount = 1) returns Vfx
+        var flakes = Emitter("flake").box(vector3(width, 0.2, width)).rate(260 * amount).limit(5000)
+        flakes = flakes.direction(<vector3 0 -1 0>, 20).speed(0.4, 0.9).turbulence(0.7, 1.5, 0.3)
+        flakes = flakes.spin(-90, 90).life(14).size(0.04, 0.09).colors([Color(255, 255, 255, 0), WHITE,
+            WHITE, Color(255, 255, 255, 0)], [0, 0.05, 0.9, 1]).glow(0).lit(0.6).soft(0).floor(0, 0, 1)
+        flakes = flakes.sorted(false)
+        return Vfx("snow").add(flakes, 0, -1, 0, <vector3 0 7 0>)
+    end
+    # Fireflies blinking as they wander over an area `width` across.
+    function fireflies(double width = 6, Color color = Color(200, 255, 120)) returns Vfx
+        var e = Emitter("glow").box(vector3(width, 1.2, width)).rate(4).limit(80).life(5, 9)
+        e = e.speed(0.05, 0.2).spread(360).turbulence(0.6, 1.5, 0.3).size(0.07, 0.12)
+        e = e.colors([color.fade(0), color, color.fade(0.15), color, color.fade(0.1), color, color.fade(0)],
+            [0, 0.15, 0.3, 0.45, 0.65, 0.8, 1]).brightness(6).soft(0)
+        return Vfx("fireflies").add(e, 0, -1, 0, <vector3 0 1 0>)
+    end
+    # Dust motes hanging in the air, catching the light.
+    function motes(double width = 6, Color color = Color(255, 240, 210)) returns Vfx
+        var e = Emitter("dot").box(vector3(width, 2.5, width)).rate(15).limit(300).life(6, 10)
+        e = e.speed(0.01, 0.05).spread(360).turbulence(0.15, 2, 0.2).size(0.008, 0.016)
+        e = e.colors([color.fade(0), color.fade(0.6), color.fade(0)]).brightness(2).glow(0.8).soft(0)
+        return Vfx("motes").add(e, 0, -1, 0, <vector3 0 1.25 0>)
+    end
+
+    # --- Trails
+    # A sword's sweep: draw it with draw_blade() after add_blade(base, tip) each frame.
+    function slash(Color color = Color(170, 210, 255)) returns Trail
+        var t = Trail(0.16, 0.1)
+        t.sprite = "slash"
+        t.brightness = 3
+        t.smoothness = 6
+        t.spacing = 0.01
+        return t.colors([WHITE, color, color.fade(0)], [0, 0.35, 1])
+    end
+    # A streak behind something fast (a dash, a thrown blade, a comet).
+    function streak(Color color = Color(255, 200, 120), double width = 0.15) returns Trail
+        var t = Trail(0.3, width)
+        t.brightness = 3
+        return t.colors([WHITE, color, color.fade(0)], [0, 0.3, 1])
+    end
+end
+var vfx = VfxPlayer()
+
 # One particle of a Particles emitter.
 struct Particle
     vector2 position

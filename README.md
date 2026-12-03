@@ -7,7 +7,9 @@ post-processing (sun rays, volumetric light, bloom, ambient occlusion, depth of 
 passes for writing your own (the separate Vernier package is built on them),
 animation in code (rigs, clips, blend spaces, layers, IK, hair and cloth physics, procedural
 walking, and a built-in animation editor), models sculpted in code (smoothly blended shapes,
-skinned bodies, and procedural materials), collision worlds with walking
+skinned bodies, and procedural materials), visual effects made in code (particles that
+swirl, bounce, light, and trail; fire, smoke, explosions, magic, weather, sword trails, and
+lightning), collision worlds with walking
 bodies and pathfinding, sound placed in space and streamed music, and what
 fighting games and other frame-exact games need: fixed-step ticks, input history with motion
 inputs, frame data, hitstop, camera shake, and debug drawing. Drawn with OpenGL through SDL3.
@@ -715,6 +717,243 @@ separate a model that looks made from one that looks like stacked primitives:
 - **Look, then fix.** Render a turntable (and a filmstrip for motion) after every change of
   substance, and compare it with what the model is meant to be.
 
+## Visual effects
+
+Fire, smoke, explosions, magic, weather, sword trails, and lightning, all made in code: no
+textures to paint, no effect editor. Its parts:
+
+- An `Emitter` sends out particles and moves them along. Its settings are chained calls, and
+  each one returns the emitter.
+- A `Vfx` puts emitters together, with timing, a light, and a shake.
+- `ap.vfx` plays effects and holds ready-made ones you can take apart.
+- A `Trail` is a ribbon behind something moving.
+- `Lightning` strikes between two points.
+
+Particles are simulated in native code: thousands per frame cost little. The renderer gives
+them depth:
+
+- they glow into bloom
+- soft particles melt into the ground instead of cutting through it
+- smoke is lit by the sun, the sky, and nearby lights
+- heat haze bends what is behind it
+
+```flywheel
+var fire = ap.vfx.campfire()                    # flames, embers, smoke, and a flickering light
+fire.place(<vector3 0 0 0>)
+fire.warm(2)                                    # already burning when the scene starts
+
+# an emitter of your own: sparks pouring over a rim
+var sparks = ap.Emitter("spark").ring(0.45).rate(90).life(0.8, 1.4)
+sparks = sparks.direction(<vector3 0 1 0>, 50).speed(0.6, 1.4).falls(6).floor(0, 0.25)
+sparks = sparks.size(0.02, 0.035).stretch(0.05).brightness(6)
+sparks = sparks.colors([ap.Color(255, 250, 220), ap.Color(120, 220, 255), ap.Color(60, 120, 255, 0)], [0, 0.3, 1])
+sparks.place(<vector3 4 1.1 4>)
+
+while ap.frame() do
+    if ap.mouse_pressed(ap.MOUSE_LEFT) do
+        ap.vfx.play(ap.vfx.explosion(), target)  # plays, then frees itself
+    end
+    ap.vfx.update()
+    fire.update()
+    sparks.update()
+    ap.clear(ap.SKY)
+    ap.scene_3d(camera, function()
+        draw_world()
+        fire.draw()                             # effects after the solid things
+        sparks.draw()
+        ap.vfx.draw()
+    end)
+end
+```
+
+### Emitters
+
+`ap.Emitter(sprite)` starts with one of the built-in sprites, drawn in code at start:
+
+| Sprite | What it is |
+| --- | --- |
+| `glow`, `dot` | a soft light and a small round dot |
+| `spark`, `flare`, `star` | a sharp streak of light, a four-pointed lens flare, and a star |
+| `smoke`, `fire` | puffs and flames: 16-frame flipbooks that animate over each particle's life |
+| `cloud` | a soft billow |
+| `ring` | a thin circle (for shockwaves) |
+| `shard`, `flake`, `drop`, `bubble` | debris, snow, water, and bubbles |
+| `rune` | a magic circle |
+| `trail`, `slash` | ribbons for trails and a blade's sweep |
+| `pixel` | one hard square |
+
+Each call below sets one thing about the emitter and returns it.
+
+**Where particles start:**
+
+- `point()`
+- `sphere(radius, surface)`
+- `ellipsoid(radii)`
+- `hemisphere(radius)`
+- `box(size, surface)`
+- `disc(radius, edge, thickness)`
+- `ring(radius)`
+- `line(length)`
+
+**How many:**
+
+- `rate(per_second, per_unit)`: per_unit emits for each unit the emitter moves, which fills
+  a fast emitter's path evenly.
+- `emit(n)`: a burst.
+- `emit_at(point, n)`
+- `limit(count)`
+- `life(min, max)`
+
+**How they move:**
+
+- `speed(min, max)`
+- `direction(way, spread)` and `spread(degrees)`
+- `outward()`: away from the emitter's center.
+- `inherit(amount)`: takes on the emitter's own motion.
+- `gravity(pull)`, `falls(9.8)` and `rises(1)`
+- `drag(amount)`
+- `turbulence(strength, size, change)`: curl noise, so particles swirl without bunching.
+- `swirl(strength, pull)`: around the emitter's up axis.
+- `local()`: particles move with the emitter.
+
+**What they hit:**
+
+- `floor(y, bounce, friction, die)`
+- `collide(world, bounce, friction, die)`: any collision `World`.
+- `on_death(emitter, n)`: starts n particles of another emitter where each particle ends.
+- `on_hit(emitter, n)`: the same, where each particle hits something. Use these for
+  fireworks, splashes, and dust from debris.
+
+**How they look:**
+
+- `colors(colors, times, brightness)`: a gradient over each particle's life.
+- `variety(...)`: a second gradient; each particle mixes the two by a random amount.
+- `brightness(amount)`: above 1 blooms.
+- `sizes(curve, times)`
+- `size(min, max)`
+- `aspect(ratio)`
+- `spin(min, max)`
+- `jitter(amount)`: a flicker.
+- `glow(1)`: adds its light to what is behind it.
+- `lit(1)`: shaded by the sun, the sky, and lights, like smoke and dust.
+- `soft(distance)`
+- `distort(strength)`: bends the view behind it.
+- `facing(way)`: `camera`, `velocity`, `ground`, `upright` (turns only about the vertical),
+  or `emitter` (lies in the emitter's plane).
+- `stretch(amount)`: long along its motion, like sparks and rain.
+- `trail(points, seconds, width)`: a ribbon behind each particle.
+- `texture(image, columns, rows, frames)` and `frames(mode, rate)`: a flipbook of your own,
+  over its `life`, `random`, or `loop`.
+- `mesh(mesh, material)`: 3D particles such as rocks, leaves, and coins.
+
+**Placing and running:**
+
+- `place(position, up)`: rotates the emitter so its +y points up.
+- `place_matrix(m)`: attaches it to a bone or a moving thing.
+- `teleport(...)`: moves it without leaving particles along the way.
+- `update(dt)`
+- `draw()` inside `begin_3d`
+- `count()`
+- `particle(i)`: a particle's position.
+- `clear()`
+- `spawning = false`: stops emitting and lets the particles already out finish.
+- `scaled(factor)`: grows or shrinks every distance, speed, and size.
+
+### Effects
+
+A `Vfx` plays emitters together: `add(emitter, delay, duration, burst, offset)` starts each
+one after `delay` seconds, emits for `duration` (or until `stop()`) and bursts `burst` at once,
+`offset` from where the effect is placed. `light(color, range, strength, flicker, duration)`
+lights the scene from inside it, and `shake(strength, ticks)` shakes the camera when it starts.
+
+```flywheel
+var hit = ap.Vfx("hit")
+hit.add(ap.Emitter("flare").point().speed(0).life(0.12).size(1.2).brightness(8), 0, 0, 1)
+var sparks = ap.Emitter("spark").sphere(0.05).outward().speed(4, 9).life(0.2, 0.5).falls(9)
+hit.add(sparks.size(0.03).stretch(0.04).brightness(5), 0, 0, 30)
+hit.light(ap.Color(255, 200, 140), 4, 2, 0, 0.15)
+ap.vfx.play(hit, point, normal)                     # facing out of the surface it hit
+```
+
+Its methods:
+
+- `place(position, up)`
+- `update(dt)`
+- `draw()`
+- `restart()`
+- `stop()`: emitting ends and what is in the air finishes.
+- `finished()`
+- `warm(seconds)`
+- `ground(y)`: where floors are. By default a floor is level with where the effect plays.
+- `free()`
+
+`ap.vfx.play(effect, position, up)` plays an effect, updates and draws it with everything else
+`ap.vfx` plays, and frees it when it has finished.
+
+The ready-made effects take a size (or a width) and colors:
+
+- `fire`, `smoke`, `campfire`, `torch`, `embers_area`
+- `explosion`, `sparks`, `muzzle_flash`, `shockwave`, `dust`, `splash`
+- `magic`, `portal`, `heal`, `teleport`, `poison`
+- `firework`
+- `rain`, `snow`, `fireflies`, `motes`
+
+Each is a `Vfx` you can change after it is made: `emitters()` gives its parts.
+
+Effects light the scene with point lights 4 to 7 (`ap.vfx.light_slots`). When more effects
+want a light than there are, the brightest and briefest win, so a flash lights the scene even
+in a room full of torches.
+
+### Trails and lightning
+
+`ap.Trail(life, width)` follows a point you `add()` each frame, or a blade's base and tip with
+`add_blade()`. It draws a smoothed ribbon that fades over `life` seconds; draw it with
+`draw()` or `draw_blade()`. You can set its `colors()`, `taper`, `glow`, and `brightness`.
+`ap.vfx.slash(color)` and `ap.vfx.streak(color)` are trails ready for swords and bullets.
+
+`ap.Lightning(from, to)` makes a branching bolt that flickers, lights its surroundings, and
+dies away:
+
+- `strike(seconds)`
+- `update()`
+- `draw()`
+- its `color`, `width`, `jag`, `branches`, and `brightness`
+
+For a single bolt drawn now, use `ap.vfx.bolt(from, to, ...)`.
+
+### Effects in 2D
+
+The same effects work in 2D games:
+
+- `flat(pixels)` on an emitter or a `Vfx` makes one unit that many pixels.
+- `place_2d(point, degrees)` places it on the screen, with up turned by `degrees`.
+- `draw_2d()` draws it.
+- `ap.vfx.play_2d(effect, point)` plays one.
+
+`ap.vfx.explosion().flat(40)` is an explosion about 100 pixels across.
+
+### Making effects that look good
+
+- **Layer it.** A good effect is several emitters, each simple:
+  - a flash that lasts a few frames
+  - a hot core
+  - sparks or debris that fly far
+  - smoke or dust that lingers
+  - a light
+  - for impacts, a ring on the ground and a shake
+- **Shape it in time.** Most of an effect's energy should be in its first tenth of a second,
+  with a long, slow tail. Fast in, slow out: sizes that grow quickly then ease, and colors
+  that start white-hot and cool to their hue.
+- **Vary everything.** Use ranges for life, speed, size, and spin. `variety()` gives a second
+  palette, and turbulence keeps motion from looking straight.
+- **Brightness above 1** goes into bloom with the effects on. Fire, magic, and sparks should
+  bloom. Smoke, dust, and water should not: make them `lit()` instead, so the scene's light
+  falls on them.
+- **Soft particles and fades.** Keep `soft()` on things that touch the ground. Fade alpha in
+  and out with the color keys, never pop.
+- **Fewer, larger particles** read better than many tiny ones for smoke and fire. Many tiny
+  ones are right for sparks and embers.
+
 ## Collision
 
 A `World` holds solid, unmoving geometry: boxes, meshes, models, and loose triangles, in a
@@ -933,6 +1172,7 @@ flywheel examples/beta-6-shaders.fw     # a block world with sky, sun rays, ligh
 flywheel examples/beta-6-animation.fw   # a character made in code: blended moves, IK, a flowing cape, hair
 flywheel examples/beta-6-animator.fw    # an animation editor: pose, key, ease, mirror, and save clips
 flywheel examples/beta-9-sculpting.fw   # a meadow sculpted in code: a walking person and fox, props, surfaces
+flywheel examples/beta-10-vfx.fw        # a shrine full of effects: fire, a portal, magic, weather, explosions
 ```
 
 The Vernier package (`pulley add polymorphia.vernier`) has its own examples of what passes can do:
@@ -971,7 +1211,8 @@ a second of a 440 Hz tone.
 - One window at a time; drawing calls belong to the thread that opened it.
 - A file in your project named like a module Aperture imports (`math.fw`, `gc.fw`, `fs.fw`,
   `json.fw`, `toml.fw`, `hot.fw`) takes its place, as for any Flywheel import; rename the file.
-- `native/backend.c` is the renderer; `native/model.h` reads glTF and OBJ models;
+- `native/backend.c` is the renderer (with the particle simulation and the sprites drawn in
+  code for visual effects); `native/model.h` reads glTF and OBJ models;
   `native/sculpt.h` evaluates and meshes shapes, makes noise, and paints surfaces;
   `native/stb_image.h` (v2.32, public domain) decodes images; `native/stb_vorbis.h`
   (stb_vorbis v1.24, public domain) decodes Ogg Vorbis; `native/font5x7.h` is generated

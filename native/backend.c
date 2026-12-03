@@ -78,6 +78,8 @@ void fw_foreign_fail(const char *message);
     F(void, BindTexture, (GLenum, GLuint))                                                         \
     F(void, BindVertexArray, (GLuint))                                                             \
     F(void, BlendFuncSeparate, (GLenum, GLenum, GLenum, GLenum))                                   \
+    F(void, BlitFramebuffer,                                                                       \
+      (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum))               \
     F(void, BufferData, (GLenum, ptrdiff_t, const void *, GLenum))                                 \
     F(void, BufferSubData, (GLenum, ptrdiff_t, ptrdiff_t, const void *))                           \
     F(GLenum, CheckFramebufferStatus, (GLenum))                                                    \
@@ -1599,6 +1601,7 @@ static void build_font(void);
 static void model_release(struct Model *model);
 static void post_close(void);
 static void cloths_close(void);
+static void vfx_close(void);
 
 /* flags: 1 resizable, 2 fullscreen, 4 no vsync, 8 hidden (for tests and tools), 16 4x
    multisampling, 32 borderless. */
@@ -1799,6 +1802,7 @@ void ap_close(void) {
     }
     post_close();
     cloths_close();
+    vfx_close();
     glDeleteTextures_(1, &A.joint_texture);
     glDeleteBuffers_(1, &A.instance_vbo);
     free(A.instance_data);
@@ -3582,7 +3586,11 @@ static Material *material_of(long id) {
 }
 /* Draws `mesh` (`instances` times from the instance buffer when above 0), honoring the
    material's two-sidedness and transparency. */
+/* Counts what is drawn in 3D, so the particles' copies of the scene are only remade when it
+   changed. */
+static long vx_scene_serial = 1;
 static void draw_mesh(const Mesh *mesh, const Draw3 *d, int instances) {
+    vx_scene_serial++;
     upload3(d);
     const Material *m = d->material;
     bool two_sided = m && m->double_sided && A.culling;
@@ -4248,6 +4256,7 @@ static void sky_draw(bool hdr) {
 }
 /* Called by begin_3d once the camera is set. */
 static void post_begin(void) {
+    vx_scene_serial++;
     if (!m4_invert(P.inverse, A.viewproj))
         m4_identity(P.inverse);
     P.active = false;
@@ -5459,6 +5468,1852 @@ void ap_mesh_draw_skinned(long id, long material, ApMatrix placement, const ApMa
     }
     Draw3 d = {model, white(), color, true, false, mesh->skinned && n > 0, material_of(material)};
     draw_mesh(mesh, &d, 0);
+}
+
+/* --- Visual effects ------------------------------------------------------------------------ */
+/* Particles simulated here and drawn with their own shader (soft where they meet surfaces, lit
+   like smoke or glowing like fire, bright enough to bloom, bending the picture behind them),
+   ribbons that trail behind moving things, lightning, and the sprites they are drawn with,
+   painted procedurally. */
+
+#define VX_MAX_EMITTERS 2048
+#define VX_MAX_TRAILS 512
+#define VX_KEYS 8
+#define VX_TRAIL_POINTS 32
+#define VX_TRAIL_SAMPLES 256
+
+/* What ap_vfx_settings takes, in order. */
+enum {
+    V_SHAPE, /* 0 point, 1 sphere, 2 box, 3 disc (xz), 4 line (x), 5 hemisphere (y up) */
+    V_SHAPE_X,
+    V_SHAPE_Y,
+    V_SHAPE_Z,
+    V_SURFACE, /* from the shape's surface (a disc's edge) rather than inside it */
+    V_RATE,    /* a second */
+    V_PER_UNIT, /* for each unit the emitter moves */
+    V_LIMIT,
+    V_LIFE_MIN,
+    V_LIFE_MAX,
+    V_SPEED_MIN,
+    V_SPEED_MAX,
+    V_DIR_X,
+    V_DIR_Y,
+    V_DIR_Z,
+    V_SPREAD, /* degrees across the cone of directions (360: every way) */
+    V_RADIAL, /* outward from the shape's center instead */
+    V_INHERIT, /* of the emitter's own velocity */
+    V_GRAVITY_X,
+    V_GRAVITY_Y,
+    V_GRAVITY_Z,
+    V_DRAG,
+    V_TURBULENCE,
+    V_TURBULENCE_SCALE,
+    V_TURBULENCE_SPEED,
+    V_VORTEX, /* around the emitter's y axis */
+    V_ATTRACT, /* toward the emitter (negative: away) */
+    V_SIZE_MIN,
+    V_SIZE_MAX,
+    V_ASPECT, /* width / height */
+    V_SPIN_MIN,
+    V_SPIN_MAX,
+    V_RANDOM_ANGLE,
+    V_FACING, /* 0 camera, 1 velocity (stretched), 2 ground, 3 upright, 4 the emitter's plane */
+    V_STRETCH,
+    V_GLOW, /* 0 blended over, 1 added (light) */
+    V_INTENSITY,
+    V_LIT,
+    V_SOFT,
+    V_DISTORT,
+    V_JITTER, /* brightness varies between particles */
+    V_COLUMNS,
+    V_ROWS,
+    V_FRAMES,
+    V_FRAME_MODE, /* 0 over life, 1 one at random, 2 looping at a rate */
+    V_FRAME_RATE,
+    V_FLOOR,
+    V_FLOOR_Y,
+    V_BOUNCE,
+    V_FRICTION,
+    V_DIE_ON_HIT,
+    V_WORLD,
+    V_LOCAL,
+    V_TRAIL, /* points */
+    V_TRAIL_TIME,
+    V_TRAIL_WIDTH,
+    V_DEATH_EMITTER,
+    V_DEATH_COUNT,
+    V_HIT_EMITTER,
+    V_HIT_COUNT,
+    V_SORT,
+    V_SEED,
+    V_COUNT
+};
+
+typedef struct {
+    float p[3], v[3];
+    float age, life, size, angle, spin, seed, shade, pick;
+    float axis[3];
+    float trail_clock;
+    int trail_count, trail_head;
+} VxParticle;
+
+typedef struct {
+    bool used, placed;
+    float s[V_COUNT];
+    float colors[2][VX_KEYS][6];
+    int color_keys[2];
+    float sizes[VX_KEYS][2];
+    int size_keys;
+    float matrix[16], previous[16], velocity[3];
+    VxParticle *items;
+    float *trails;
+    int count, capacity, trail_points;
+    float carry, travel;
+    unsigned rng;
+    double time;
+    int texture;
+} VxEmitter;
+
+typedef struct {
+    float x, y, z, u0, v0, u1, v1, r, g, b, a, blend, lx, ly, seed;
+} VxVertex;
+
+enum { T_LIFE, T_WIDTH, T_BLADE, T_GLOW, T_INTENSITY, T_LIT, T_SOFT, T_MIN_DISTANCE, T_TAPER,
+       T_SMOOTH, T_COUNT };
+typedef struct {
+    bool used;
+    float s[T_COUNT];
+    float colors[VX_KEYS][6];
+    int color_keys;
+    float points[VX_TRAIL_SAMPLES][7]; /* newest first: one edge, the other, age */
+    int count;
+    int texture;
+} VxTrail;
+
+static struct {
+    VxEmitter emitters[VX_MAX_EMITTERS];
+    VxTrail trails[VX_MAX_TRAILS];
+    GLuint program, vao, vbo;
+    int vbo_capacity;
+    GLint u_viewproj, u_texture, u_depth, u_scene, u_soft, u_near, u_far, u_perspective,
+        u_has_depth, u_screen, u_lit, u_ambient, u_sun_direction, u_sun_light, u_light_count,
+        u_light_position, u_light_color, u_fog_color, u_fog_range, u_hdr, u_glow, u_distort, u_time,
+        u_eye, u_right, u_up, u_sky_top, u_sky_side, u_sky_bottom;
+    bool failed;
+    VxVertex *verts;
+    int vert_count, vert_capacity;
+    int *order;
+    float *keys;
+    int order_capacity;
+    /* copies of the scene's depth and light, for soft particles and distortion */
+    GLuint depth_fbo, depth_texture, color_fbo, color_texture;
+    int copy_w, copy_h;
+    long depth_serial, color_serial;
+} VX;
+
+
+/* --- Random numbers ------------------------------------------------------------------------ */
+static float vx_random(unsigned *state) {
+    unsigned x = *state ? *state : 0x9E3779B9u;
+    x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+    *state = x;
+    return (x >> 8) * (1.0f / 16777216.0f);
+}
+static float vx_between(unsigned *state, float a, float b) {
+    return a + (b - a) * vx_random(state);
+}
+static void vx_unit(unsigned *state, float *out) {
+    float z = vx_random(state) * 2 - 1, a = vx_random(state) * 6.2831853f;
+    float r = sqrtf(fmaxf(0, 1 - z * z));
+    out[0] = r * cosf(a), out[1] = z, out[2] = r * sinf(a);
+}
+
+/* --- Curves -------------------------------------------------------------------------------- */
+/* Keys of time, red, green, blue, alpha, and brightness; out gets the last five. */
+static void vx_gradient(const float (*keys)[6], int count, float t, float *out) {
+    if (count <= 0) {
+        out[0] = out[1] = out[2] = out[3] = out[4] = 1;
+        return;
+    }
+    if (t <= keys[0][0] || count == 1) {
+        memcpy(out, keys[0] + 1, 5 * sizeof(float));
+        return;
+    }
+    for (int i = 1; i < count; i++)
+        if (t <= keys[i][0]) {
+            float span = keys[i][0] - keys[i - 1][0];
+            float f = span > 1e-6f ? (t - keys[i - 1][0]) / span : 1;
+            for (int c = 0; c < 5; c++)
+                out[c] = keys[i - 1][c + 1] + (keys[i][c + 1] - keys[i - 1][c + 1]) * f;
+            return;
+        }
+    memcpy(out, keys[count - 1] + 1, 5 * sizeof(float));
+}
+static float vx_curve(const float (*keys)[2], int count, float t) {
+    if (count <= 0)
+        return 1;
+    if (t <= keys[0][0] || count == 1)
+        return keys[0][1];
+    for (int i = 1; i < count; i++)
+        if (t <= keys[i][0]) {
+            float span = keys[i][0] - keys[i - 1][0];
+            float f = span > 1e-6f ? (t - keys[i - 1][0]) / span : 1;
+            f = f * f * (3 - 2 * f);
+            return keys[i - 1][1] + (keys[i][1] - keys[i - 1][1]) * f;
+        }
+    return keys[count - 1][1];
+}
+static float vx_linear(float c) {
+    return powf(fmaxf(c, 0), 2.2f);
+}
+
+/* --- Emitters ------------------------------------------------------------------------------ */
+static VxEmitter *vx_emitter(long id) {
+    if (id <= 0 || id >= VX_MAX_EMITTERS || !VX.emitters[id].used)
+        return NULL;
+    return &VX.emitters[id];
+}
+static void vx_defaults(VxEmitter *e) {
+    float *s = e->s;
+    memset(s, 0, sizeof e->s);
+    s[V_LIMIT] = 1000;
+    s[V_LIFE_MIN] = s[V_LIFE_MAX] = 1;
+    s[V_SPEED_MIN] = s[V_SPEED_MAX] = 1;
+    s[V_DIR_Y] = 1;
+    s[V_SPREAD] = 30;
+    s[V_TURBULENCE_SCALE] = 1;
+    s[V_TURBULENCE_SPEED] = 0.5f;
+    s[V_SIZE_MIN] = s[V_SIZE_MAX] = 0.1f;
+    s[V_ASPECT] = 1;
+    s[V_GLOW] = 1;
+    s[V_INTENSITY] = 1;
+    s[V_SOFT] = 0.2f;
+    s[V_COLUMNS] = s[V_ROWS] = s[V_FRAMES] = 1;
+    s[V_TRAIL_WIDTH] = 1;
+    s[V_SORT] = 1;
+}
+long ap_vfx_new(void) {
+    for (int i = 1; i < VX_MAX_EMITTERS; i++)
+        if (!VX.emitters[i].used) {
+            VxEmitter *e = &VX.emitters[i];
+            memset(e, 0, sizeof *e);
+            e->used = true;
+            vx_defaults(e);
+            m4_identity(e->matrix);
+            m4_identity(e->previous);
+            e->rng = 0x2545F491u * (unsigned)(i + 1);
+            return i;
+        }
+    fail("too many particle emitters (%d)", VX_MAX_EMITTERS - 1);
+    return 0;
+}
+void ap_vfx_free(long id) {
+    VxEmitter *e = vx_emitter(id);
+    if (!e)
+        return;
+    free(e->items);
+    free(e->trails);
+    memset(e, 0, sizeof *e);
+}
+static void vx_reserve(VxEmitter *e, int limit, int trail_points) {
+    if (trail_points != e->trail_points) {
+        free(e->trails);
+        e->trails = NULL;
+        e->trail_points = trail_points;
+        for (int i = 0; i < e->count; i++)
+            e->items[i].trail_count = 0;
+        if (trail_points > 0 && e->capacity > 0)
+            e->trails = calloc((size_t)e->capacity * trail_points * 3, sizeof(float));
+    }
+    if (limit <= e->capacity)
+        return;
+    int capacity = e->capacity ? e->capacity : 64;
+    while (capacity < limit)
+        capacity *= 2;
+    e->items = realloc(e->items, (size_t)capacity * sizeof(VxParticle));
+    if (e->trail_points > 0)
+        e->trails = realloc(e->trails, (size_t)capacity * e->trail_points * 3 * sizeof(float));
+    e->capacity = capacity;
+}
+void ap_vfx_settings(long id, const double *values, long count) {
+    VxEmitter *e = vx_emitter(id);
+    if (!e || !values)
+        return;
+    float seed = e->s[V_SEED];
+    for (long i = 0; i < count && i < V_COUNT; i++)
+        e->s[i] = (float)values[i];
+    if (e->s[V_SEED] != seed && e->s[V_SEED] != 0)
+        e->rng = 0x9E3779B9u ^ (unsigned)(e->s[V_SEED] * 7919.0f);
+    int limit = (int)fminf(fmaxf(e->s[V_LIMIT], 1), 200000);
+    int trail = (int)fminf(fmaxf(e->s[V_TRAIL], 0), VX_TRAIL_POINTS);
+    vx_reserve(e, limit, trail);
+    if (e->count > limit)
+        e->count = limit;
+}
+/* Colors over a particle's life: `count` keys of time, red, green, blue, alpha (0 to 1, as
+   colors are written), and brightness. `which` 1 sets a second gradient: each particle then takes its own
+   blend of the two. */
+void ap_vfx_colors(long id, long which, const double *values, long count) {
+    VxEmitter *e = vx_emitter(id);
+    if (!e || !values || which < 0 || which > 1)
+        return;
+    int keys = (int)(count / 6);
+    if (keys > VX_KEYS)
+        keys = VX_KEYS;
+    for (int k = 0; k < keys; k++)
+        for (int c = 0; c < 6; c++)
+            e->colors[which][k][c] = (float)values[k * 6 + c];
+    e->color_keys[which] = keys;
+}
+/* Sizes over life, as multipliers: keys of time and size. */
+void ap_vfx_sizes(long id, const double *values, long count) {
+    VxEmitter *e = vx_emitter(id);
+    if (!e || !values)
+        return;
+    int keys = (int)(count / 2);
+    if (keys > VX_KEYS)
+        keys = VX_KEYS;
+    for (int k = 0; k < keys; k++)
+        e->sizes[k][0] = (float)values[k * 2], e->sizes[k][1] = (float)values[k * 2 + 1];
+    e->size_keys = keys;
+}
+void ap_vfx_texture(long id, long texture) {
+    VxEmitter *e = vx_emitter(id);
+    if (e)
+        e->texture = (int)texture;
+}
+/* Where the emitter is (and which way it faces) now. `jump` moves it without filling the
+   way between with particles. */
+void ap_vfx_place(long id, ApMatrix m, bool jump, double dt) {
+    VxEmitter *e = vx_emitter(id);
+    if (!e)
+        return;
+    float next[16];
+    for (int i = 0; i < 16; i++)
+        next[i] = (float)m.m[i];
+    if (!e->placed || jump) {
+        memcpy(e->previous, next, sizeof next);
+        e->velocity[0] = e->velocity[1] = e->velocity[2] = 0;
+    } else {
+        memcpy(e->previous, e->matrix, sizeof next);
+        if (dt > 1e-6)
+            for (int c = 0; c < 3; c++)
+                e->velocity[c] = (next[12 + c] - e->matrix[12 + c]) / (float)dt;
+    }
+    memcpy(e->matrix, next, sizeof next);
+    e->placed = true;
+}
+static void vx_direction(VxEmitter *e, const float *local, float *out) {
+    const float *m = e->matrix;
+    for (int c = 0; c < 3; c++)
+        out[c] = m[c] * local[0] + m[4 + c] * local[1] + m[8 + c] * local[2];
+}
+/* A new particle `fraction` of the way from where the emitter was to where it is, already
+   `age` seconds old; `at`, when given, is where it starts instead (in the world), moving with
+   `base` added to its own velocity. */
+static void vx_spawn(VxEmitter *e, float fraction, float age, const float *at, const float *base) {
+    int limit = (int)e->s[V_LIMIT];
+    if (e->count >= limit || e->count >= e->capacity)
+        return;
+    const float *s = e->s;
+    unsigned *r = &e->rng;
+    VxParticle *p = &e->items[e->count++];
+    memset(p, 0, sizeof *p);
+    float local[3] = {0, 0, 0}, sx = s[V_SHAPE_X], sy = s[V_SHAPE_Y], sz = s[V_SHAPE_Z];
+    bool surface = s[V_SURFACE] > 0.5f;
+    switch ((int)s[V_SHAPE]) {
+    case 1:
+    case 5: {
+        vx_unit(r, local);
+        float k = surface ? 1 : cbrtf(vx_random(r));
+        if ((int)s[V_SHAPE] == 5)
+            local[1] = fabsf(local[1]);
+        local[0] *= sx * k, local[1] *= (sy > 0 ? sy : sx) * k, local[2] *= (sz > 0 ? sz : sx) * k;
+        break;
+    }
+    case 2:
+        for (int c = 0; c < 3; c++)
+            local[c] = vx_between(r, -1, 1);
+        if (surface) {
+            int face = (int)(vx_random(r) * 3) % 3;
+            local[face] = local[face] < 0 ? -1.0f : 1.0f;
+        }
+        local[0] *= sx, local[1] *= sy, local[2] *= sz;
+        break;
+    case 3: {
+        float a = vx_random(r) * 6.2831853f, k = surface ? 1 : sqrtf(vx_random(r));
+        local[0] = cosf(a) * sx * k, local[2] = sinf(a) * (sz > 0 ? sz : sx) * k;
+        local[1] = sy > 0 ? vx_between(r, -sy, sy) : 0;
+        break;
+    }
+    case 4:
+        local[0] = vx_between(r, -0.5f, 0.5f) * sx;
+        break;
+    default:
+        break;
+    }
+    /* direction */
+    float dir[3];
+    if (s[V_RADIAL] > 0.5f) {
+        float len = sqrtf(local[0] * local[0] + local[1] * local[1] + local[2] * local[2]);
+        if (len > 1e-5f)
+            for (int c = 0; c < 3; c++)
+                dir[c] = local[c] / len;
+        else
+            vx_unit(r, dir);
+        if ((int)s[V_SHAPE] == 3 && len > 1e-5f) { /* a disc throws out flat, then up a little */
+            dir[1] += vx_between(r, 0, 1) * s[V_SPREAD] / 180.0f;
+            float l = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+            for (int c = 0; c < 3; c++)
+                dir[c] /= l;
+        }
+    } else {
+        float axis[3] = {s[V_DIR_X], s[V_DIR_Y], s[V_DIR_Z]};
+        float len = sqrtf(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+        if (len < 1e-6f)
+            axis[1] = 1, len = 1;
+        for (int c = 0; c < 3; c++)
+            axis[c] /= len;
+        float half = fminf(fmaxf(s[V_SPREAD], 0), 360) * 0.5f * 3.14159265f / 180.0f;
+        float z = vx_between(r, cosf(half), 1), a = vx_random(r) * 6.2831853f;
+        float q = sqrtf(fmaxf(0, 1 - z * z));
+        float t1[3], t2[3];
+        float helper[3] = {fabsf(axis[1]) < 0.9f ? 0.0f : 1.0f, fabsf(axis[1]) < 0.9f ? 1.0f : 0.0f, 0};
+        v3_cross(t1, axis, helper);
+        v3_normalize(t1);
+        v3_cross(t2, axis, t1);
+        for (int c = 0; c < 3; c++)
+            dir[c] = axis[c] * z + (t1[c] * cosf(a) + t2[c] * sinf(a)) * q;
+    }
+    float speed = vx_between(r, s[V_SPEED_MIN], s[V_SPEED_MAX]);
+    if (s[V_LOCAL] > 0.5f) {
+        memcpy(p->p, local, sizeof local);
+        for (int c = 0; c < 3; c++)
+            p->v[c] = dir[c] * speed;
+    } else {
+        float world_dir[3];
+        vx_direction(e, dir, world_dir);
+        float world[3];
+        vx_direction(e, local, world);
+        for (int c = 0; c < 3; c++) {
+            float origin = at ? at[c]
+                              : e->previous[12 + c] + (e->matrix[12 + c] - e->previous[12 + c]) * fraction;
+            p->p[c] = origin + world[c];
+            p->v[c] = world_dir[c] * speed + e->velocity[c] * s[V_INHERIT] + (base ? base[c] : 0);
+        }
+    }
+    p->life = fmaxf(vx_between(r, s[V_LIFE_MIN], s[V_LIFE_MAX]), 0.001f);
+    p->size = vx_between(r, s[V_SIZE_MIN], s[V_SIZE_MAX]);
+    p->angle = s[V_RANDOM_ANGLE] > 0.5f ? vx_random(r) * 360 : 0;
+    p->spin = vx_between(r, s[V_SPIN_MIN], s[V_SPIN_MAX]);
+    p->seed = vx_random(r);
+    p->pick = vx_random(r);
+    p->shade = 1 + (vx_random(r) * 2 - 1) * s[V_JITTER];
+    vx_unit(r, p->axis);
+    p->age = age;
+    for (int c = 0; c < 3; c++)
+        p->p[c] += p->v[c] * age;
+}
+/* Emits `count` particles now, from the emitter's shape. */
+void ap_vfx_emit(long id, long count) {
+    VxEmitter *e = vx_emitter(id);
+    if (!e)
+        return;
+    for (long i = 0; i < count; i++)
+        vx_spawn(e, 1, 0, NULL, NULL);
+}
+/* Emits `count` particles at a point in the world (for sub-emitters and hits). */
+void ap_vfx_emit_at(long id, long count, double x, double y, double z) {
+    VxEmitter *e = vx_emitter(id);
+    if (!e)
+        return;
+    float at[3] = {(float)x, (float)y, (float)z};
+    for (long i = 0; i < count; i++)
+        vx_spawn(e, 1, 0, at, NULL);
+}
+void ap_vfx_clear(long id) {
+    VxEmitter *e = vx_emitter(id);
+    if (e)
+        e->count = 0;
+}
+long ap_vfx_count(long id) {
+    VxEmitter *e = vx_emitter(id);
+    return e ? e->count : 0;
+}
+/* Swirling noise that moves without gathering anywhere (the curl of three noises). */
+static void vx_curl(float x, float y, float z, unsigned seed, float *out) {
+    const float h = 0.15f;
+#define VXN(k, a, b, c) sc_noise3p(a, b, c, seed + k * 101u, 0)
+    float dz_dy = VXN(2, x, y + h, z) - VXN(2, x, y - h, z);
+    float dy_dz = VXN(1, x, y, z + h) - VXN(1, x, y, z - h);
+    float dx_dz = VXN(0, x, y, z + h) - VXN(0, x, y, z - h);
+    float dz_dx = VXN(2, x + h, y, z) - VXN(2, x - h, y, z);
+    float dy_dx = VXN(1, x + h, y, z) - VXN(1, x - h, y, z);
+    float dx_dy = VXN(0, x, y + h, z) - VXN(0, x, y - h, z);
+#undef VXN
+    float k = 1 / (2 * h);
+    out[0] = (dz_dy - dy_dz) * k, out[1] = (dx_dz - dz_dx) * k, out[2] = (dy_dx - dx_dy) * k;
+}
+double ap_world_raycast(long id, double ox, double oy, double oz, double dx, double dy, double dz,
+                        double reach);
+double ap_world_result(long index);
+static void vx_kill(VxEmitter *e, int i) {
+    e->count--;
+    if (i != e->count) {
+        e->items[i] = e->items[e->count];
+        if (e->trails)
+            memcpy(e->trails + (size_t)i * e->trail_points * 3,
+                   e->trails + (size_t)e->count * e->trail_points * 3,
+                   (size_t)e->trail_points * 3 * sizeof(float));
+    }
+}
+static void vx_step(VxEmitter *e, float h, bool spawning, float fraction_from, float fraction_to);
+/* Moves the particles on by `dt` seconds and, when `spawning`, emits new ones at the rate: in
+   steps of at most a thirtieth, for up to two seconds. */
+void ap_vfx_update(long id, double dt, bool spawning) {
+    VxEmitter *e = vx_emitter(id);
+    if (!e || dt <= 0)
+        return;
+    double total = fmin(dt, 2.0);
+    int steps = (int)ceil(total * 30 - 1e-9);
+    if (steps < 1)
+        steps = 1;
+    for (int i = 0; i < steps; i++)
+        vx_step(e, (float)(total / steps), spawning, (float)i / steps, (float)(i + 1) / steps);
+}
+static void vx_step(VxEmitter *e, float h, bool spawning, float fraction_from, float fraction_to) {
+    const float *s = e->s;
+    e->time += h;
+    if (spawning) {
+        float moved = 0;
+        for (int c = 0; c < 3; c++) {
+            float d = e->matrix[12 + c] - e->previous[12 + c];
+            moved += d * d;
+        }
+        moved = sqrtf(moved) * (fraction_to - fraction_from);
+        e->carry += s[V_RATE] * h + s[V_PER_UNIT] * moved;
+        int n = (int)e->carry;
+        e->carry -= n;
+        for (int k = 0; k < n; k++) {
+            float f = (k + 1.0f) / n;
+            vx_spawn(e, fraction_from + (fraction_to - fraction_from) * f, (1 - f) * h, NULL, NULL);
+        }
+    }
+    /* sub-emitters */
+    VxEmitter *death = s[V_DEATH_EMITTER] > 0 ? vx_emitter((long)s[V_DEATH_EMITTER]) : NULL;
+    VxEmitter *hit = s[V_HIT_EMITTER] > 0 ? vx_emitter((long)s[V_HIT_EMITTER]) : NULL;
+    if (death == e)
+        death = NULL;
+    if (hit == e)
+        hit = NULL;
+    float center[3] = {e->matrix[12], e->matrix[13], e->matrix[14]};
+    float up[3] = {e->matrix[4], e->matrix[5], e->matrix[6]};
+    v3_normalize(up);
+    bool local = s[V_LOCAL] > 0.5f;
+    if (local)
+        center[0] = center[1] = center[2] = 0, up[0] = 0, up[1] = 1, up[2] = 0;
+    float drag = expf(-s[V_DRAG] * h);
+    float turbulence = s[V_TURBULENCE], scale = fmaxf(s[V_TURBULENCE_SCALE], 1e-3f);
+    float flow = (float)e->time * s[V_TURBULENCE_SPEED];
+    bool floor = s[V_FLOOR] > 0.5f && !local;
+    long world = local ? 0 : (long)s[V_WORLD];
+    unsigned noise_seed = 17u + (unsigned)s[V_SEED];
+    int points = e->trail_points;
+    float interval = points > 1 ? fmaxf(s[V_TRAIL_TIME], 0.01f) / (points - 1) : 0;
+    for (int i = 0; i < e->count;) {
+        VxParticle *p = &e->items[i];
+        p->age += h;
+        if (p->age >= p->life) {
+            if (death && !local) {
+                float base[3] = {p->v[0], p->v[1], p->v[2]};
+                for (int c = 0; c < 3; c++)
+                    base[c] *= death->s[V_INHERIT];
+                for (int k = 0; k < (int)s[V_DEATH_COUNT]; k++)
+                    vx_spawn(death, 1, 0, p->p, base);
+            }
+            vx_kill(e, i);
+            continue;
+        }
+        float *v = p->v;
+        v[0] += s[V_GRAVITY_X] * h, v[1] += s[V_GRAVITY_Y] * h, v[2] += s[V_GRAVITY_Z] * h;
+        if (turbulence != 0) {
+            float curl[3];
+            vx_curl(p->p[0] / scale, p->p[1] / scale + flow * 0.3f, p->p[2] / scale + flow,
+                    noise_seed, curl);
+            for (int c = 0; c < 3; c++)
+                v[c] += curl[c] * turbulence * h;
+        }
+        if (s[V_VORTEX] != 0 || s[V_ATTRACT] != 0) {
+            float d[3] = {p->p[0] - center[0], p->p[1] - center[1], p->p[2] - center[2]};
+            float along = d[0] * up[0] + d[1] * up[1] + d[2] * up[2];
+            float flat[3] = {d[0] - up[0] * along, d[1] - up[1] * along, d[2] - up[2] * along};
+            float len = sqrtf(flat[0] * flat[0] + flat[1] * flat[1] + flat[2] * flat[2]);
+            if (len > 1e-4f) {
+                float around[3];
+                v3_cross(around, up, flat);
+                for (int c = 0; c < 3; c++)
+                    v[c] += (around[c] / len * s[V_VORTEX] - flat[c] / len * s[V_ATTRACT]) * h;
+            }
+        }
+        for (int c = 0; c < 3; c++)
+            v[c] *= drag;
+        float from[3] = {p->p[0], p->p[1], p->p[2]};
+        for (int c = 0; c < 3; c++)
+            p->p[c] += v[c] * h;
+        bool hit_now = false;
+        if (world > 0) {
+            float d[3] = {p->p[0] - from[0], p->p[1] - from[1], p->p[2] - from[2]};
+            float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (len > 1e-6f) {
+                double at = ap_world_raycast(world, from[0], from[1], from[2], d[0], d[1], d[2], len);
+                if (at >= 0) {
+                    float n[3] = {(float)ap_world_result(3), (float)ap_world_result(4),
+                                  (float)ap_world_result(5)};
+                    float into = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
+                    for (int c = 0; c < 3; c++) {
+                        float normal_part = n[c] * into;
+                        v[c] = (v[c] - normal_part) * (1 - s[V_FRICTION]) - normal_part * s[V_BOUNCE];
+                        p->p[c] = (float)ap_world_result((long)c) + n[c] * 0.002f;
+                    }
+                    hit_now = true;
+                }
+            }
+        }
+        if (floor && p->p[1] < s[V_FLOOR_Y]) {
+            p->p[1] = s[V_FLOOR_Y];
+            if (v[1] < 0) {
+                v[1] = -v[1] * s[V_BOUNCE];
+                v[0] *= 1 - s[V_FRICTION], v[2] *= 1 - s[V_FRICTION];
+                hit_now = true;
+            }
+        }
+        if (hit_now && hit) {
+            for (int k = 0; k < (int)s[V_HIT_COUNT]; k++)
+                vx_spawn(hit, 1, 0, p->p, NULL);
+        }
+        if (hit_now && s[V_DIE_ON_HIT] > 0.5f) {
+            vx_kill(e, i);
+            continue;
+        }
+        p->angle += p->spin * h;
+        if (points > 0) {
+            p->trail_clock -= h;
+            if (p->trail_count == 0 || p->trail_clock <= 0) {
+                float *ring = e->trails + (size_t)i * points * 3;
+                p->trail_head = (p->trail_head + 1) % points;
+                memcpy(ring + p->trail_head * 3, p->p, 3 * sizeof(float));
+                if (p->trail_count < points)
+                    p->trail_count++;
+                p->trail_clock = interval;
+            }
+        }
+        i++;
+    }
+}
+/* A particle for the game to read: position (results 0-2), velocity (3-5), age (6), life (7),
+   size (8). */
+bool ap_vfx_particle(long id, long index) {
+    VxEmitter *e = vx_emitter(id);
+    if (!e || index < 0 || index >= e->count)
+        return false;
+    VxParticle *p = &e->items[index];
+    float world[3];
+    memcpy(world, p->p, sizeof world);
+    if (e->s[V_LOCAL] > 0.5f) {
+        float v4[4] = {p->p[0], p->p[1], p->p[2], 1}, o[4];
+        m4_transform(o, e->matrix, v4);
+        memcpy(world, o, sizeof world);
+    }
+    for (int c = 0; c < 3; c++)
+        A.result[c] = world[c], A.result[3 + c] = p->v[c];
+    A.result[6] = p->age, A.result[7] = p->life, A.result[8] = p->size;
+    return true;
+}
+
+/* --- Drawing ------------------------------------------------------------------------------- */
+static const char *vx_vertex_source =
+    "#version 330 core\n"
+    "layout(location = 0) in vec3 a_position;\n"
+    "layout(location = 1) in vec4 a_uv;\n"
+    "layout(location = 2) in vec4 a_color;\n"
+    "layout(location = 3) in vec4 a_misc;\n"
+    "uniform mat4 u_viewproj;\n"
+    "out vec3 v_world;\nout vec4 v_uv;\nout vec4 v_color;\nout vec4 v_misc;\n"
+    "void main() {\n"
+    "    v_world = a_position;\n    v_uv = a_uv;\n    v_color = a_color;\n    v_misc = a_misc;\n"
+    "    gl_Position = u_viewproj * vec4(a_position, 1.0);\n"
+    "}\n";
+static const char *vx_fragment_source =
+    "#version 330 core\n"
+    "in vec3 v_world;\nin vec4 v_uv;\nin vec4 v_color;\nin vec4 v_misc;\n"
+    "layout(location = 0) out vec4 o_color;\n"
+    "uniform sampler2D u_texture;\nuniform sampler2D u_depth;\nuniform sampler2D u_scene;\n"
+    "uniform float u_soft, u_near, u_far, u_lit, u_glow, u_distort, u_time;\n"
+    "uniform int u_perspective, u_has_depth, u_hdr, u_light_count;\n"
+    "uniform vec2 u_screen, u_fog_range;\n"
+    "uniform vec3 u_eye, u_right, u_up, u_ambient, u_sun_direction, u_sun_light, u_fog_color;\n"
+    "uniform vec3 u_sky_top, u_sky_side, u_sky_bottom;\n"
+    "uniform vec4 u_light_position[8];\nuniform vec3 u_light_color[8];\n"
+    "vec3 linear(vec3 c) { return pow(max(c, 0.0), vec3(2.2)); }\n"
+    "float distance_of(float d) {\n"
+    "    if (u_perspective != 0) {\n"
+    "        float z = d * 2.0 - 1.0;\n"
+    "        return 2.0 * u_near * u_far / (u_far + u_near - z * (u_far - u_near));\n"
+    "    }\n"
+    "    return u_near + d * (u_far - u_near);\n"
+    "}\n"
+    "void main() {\n"
+    "    vec4 t = mix(texture(u_texture, v_uv.xy), texture(u_texture, v_uv.zw), v_misc.x);\n"
+    "    float a = t.a * v_color.a;\n"
+    "    vec2 screen = gl_FragCoord.xy / u_screen;\n"
+    "    float here = distance_of(gl_FragCoord.z);\n"
+    "    if (u_has_depth != 0 && u_soft > 0.0) {\n"
+    "        float behind = distance_of(texture(u_depth, screen).r);\n"
+    "        a *= smoothstep(0.0, 1.0, clamp((behind - here) / u_soft, 0.0, 1.0));\n"
+    "    }\n"
+    "    a *= clamp((here - u_near) / 0.25, 0.0, 1.0);\n"
+    "    if (a < 0.002) discard;\n"
+    "    if (u_distort > 0.0) {\n"
+    "        vec2 bend = v_misc.yz * 0.6 + vec2(sin(v_misc.y * 7.0 + u_time * 5.0 + v_misc.w * 40.0),\n"
+    "                                          cos(v_misc.z * 6.0 + u_time * 4.3 + v_misc.w * 27.0)) * 0.4;\n"
+    "        vec2 offset = bend * u_distort * a * 0.04 / max(here * 0.25, 1.0);\n"
+    "        vec3 seen = texture(u_scene, screen - offset).rgb;\n"
+    "        float cover = clamp(a * 1.5, 0.0, 1.0);\n"
+    "        o_color = vec4(seen * cover, cover);\n"
+    "        return;\n"
+    "    }\n"
+    "    vec3 c = v_color.rgb * t.rgb;\n"
+    "    if (u_lit > 0.0) {\n"
+    "        vec3 toward = normalize(u_eye - v_world);\n"
+    "        float r2 = dot(v_misc.yz, v_misc.yz);\n"
+    "        vec3 n = normalize(u_right * v_misc.y + u_up * v_misc.z + toward * sqrt(max(1.0 - r2, 0.1)));\n"
+    "        vec3 l = normalize(-u_sun_direction);\n"
+    "        float facing = dot(n, l);\n"
+    "        /* light wraps around a puff, and some passes through it */\n"
+    "        vec3 sky = n.y > 0.0 ? mix(u_sky_side, u_sky_top, n.y) : mix(u_sky_side, u_sky_bottom, -n.y);\n"
+    "        vec3 light = linear(u_ambient) * 1.1 + sky * 1.2 + u_sun_light * (max(facing * 0.6 + 0.4, 0.0) * 0.8 +\n"
+    "                     pow(max(dot(-toward, l), 0.0), 4.0) * 0.5);\n"
+    "        for (int i = 0; i < u_light_count; i++) {\n"
+    "            vec3 d = u_light_position[i].xyz - v_world;\n"
+    "            float dist = length(d);\n"
+    "            float reach = clamp(1.0 - dist / u_light_position[i].w, 0.0, 1.0);\n"
+    "            light += linear(u_light_color[i]) * 3.0 * reach * reach *\n"
+    "                     (0.45 + 0.55 * max(dot(n, d / max(dist, 1e-4)), 0.0));\n"
+    "        }\n"
+    "        c = mix(c, c * light, u_lit);\n"
+    "    }\n"
+    "    if (u_fog_range.y > u_fog_range.x) {\n"
+    "        float fog = clamp((distance(u_eye, v_world) - u_fog_range.x) / (u_fog_range.y - u_fog_range.x), 0.0, 1.0);\n"
+    "        c = mix(c, linear(u_fog_color) * (1.0 - u_glow), fog);\n"
+    "    }\n"
+    "    if (u_hdr == 0) c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));\n"
+    "    o_color = vec4(c * a, a * (1.0 - u_glow));\n"
+    "}\n";
+
+static bool vx_build(void) {
+    if (VX.program)
+        return true;
+    if (VX.failed)
+        return false;
+    char log[1024] = "";
+    const char *vertex[] = {vx_vertex_source}, *fragment[] = {vx_fragment_source};
+    VX.program = program(vertex, 1, fragment, 1, log, sizeof log);
+    if (!VX.program) {
+        VX.failed = true;
+        fail("cannot build the particle shader: %s", log);
+        return false;
+    }
+    GLuint p = VX.program;
+#define VX_LOOKUP(name) VX.name = glGetUniformLocation_(p, #name);
+    VX_LOOKUP(u_viewproj) VX_LOOKUP(u_texture) VX_LOOKUP(u_depth) VX_LOOKUP(u_scene)
+    VX_LOOKUP(u_soft) VX_LOOKUP(u_near) VX_LOOKUP(u_far) VX_LOOKUP(u_perspective)
+    VX_LOOKUP(u_has_depth) VX_LOOKUP(u_screen) VX_LOOKUP(u_lit) VX_LOOKUP(u_ambient)
+    VX_LOOKUP(u_sun_direction) VX_LOOKUP(u_sun_light) VX_LOOKUP(u_light_count)
+    VX_LOOKUP(u_light_position) VX_LOOKUP(u_light_color) VX_LOOKUP(u_fog_color)
+    VX_LOOKUP(u_fog_range) VX_LOOKUP(u_hdr) VX_LOOKUP(u_glow) VX_LOOKUP(u_distort)
+    VX_LOOKUP(u_time) VX_LOOKUP(u_eye) VX_LOOKUP(u_right) VX_LOOKUP(u_up)
+    VX_LOOKUP(u_sky_top) VX_LOOKUP(u_sky_side) VX_LOOKUP(u_sky_bottom)
+#undef VX_LOOKUP
+    glGenVertexArrays_(1, &VX.vao);
+    glGenBuffers_(1, &VX.vbo);
+    glBindVertexArray_(VX.vao);
+    glBindBuffer_(GL_ARRAY_BUFFER, VX.vbo);
+    for (int i = 0; i < 4; i++)
+        glEnableVertexAttribArray_(i);
+    glVertexAttribPointer_(0, 3, GL_FLOAT, GL_FALSE, sizeof(VxVertex), (void *)0);
+    glVertexAttribPointer_(1, 4, GL_FLOAT, GL_FALSE, sizeof(VxVertex), (void *)offsetof(VxVertex, u0));
+    glVertexAttribPointer_(2, 4, GL_FLOAT, GL_FALSE, sizeof(VxVertex), (void *)offsetof(VxVertex, r));
+    glVertexAttribPointer_(3, 4, GL_FLOAT, GL_FALSE, sizeof(VxVertex), (void *)offsetof(VxVertex, blend));
+    glBindVertexArray_(0);
+    return true;
+}
+static VxVertex *vx_room(int count) {
+    if (VX.vert_count + count > VX.vert_capacity) {
+        int capacity = VX.vert_capacity ? VX.vert_capacity : 4096;
+        while (capacity < VX.vert_count + count)
+            capacity *= 2;
+        VX.verts = realloc(VX.verts, (size_t)capacity * sizeof(VxVertex));
+        VX.vert_capacity = capacity;
+    }
+    VxVertex *out = VX.verts + VX.vert_count;
+    VX.vert_count += count;
+    return out;
+}
+#define AP_READ_FRAMEBUFFER 0x8CA8
+#define AP_DRAW_FRAMEBUFFER 0x8CA9
+/* Copies the scene's depth (and its light) so particles can read them while drawing into it. */
+static void vx_copy(bool color) {
+    if (!P.active)
+        return;
+    int w = P.width, h = P.height;
+    if (VX.copy_w != w || VX.copy_h != h) {
+        if (VX.depth_fbo) {
+            glDeleteFramebuffers_(1, &VX.depth_fbo);
+            glDeleteTextures_(1, &VX.depth_texture);
+            glDeleteFramebuffers_(1, &VX.color_fbo);
+            glDeleteTextures_(1, &VX.color_texture);
+        }
+        glGenTextures_(1, &VX.depth_texture);
+        glBindTexture_(GL_TEXTURE_2D, VX.depth_texture);
+        glTexImage2D_(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT,
+                      GL_UNSIGNED_INT, NULL);
+        glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
+        glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
+        glGenFramebuffers_(1, &VX.depth_fbo);
+        glBindFramebuffer_(GL_FRAMEBUFFER, VX.depth_fbo);
+        glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, VX.depth_texture, 0);
+        glDrawBuffer_(GL_NONE);
+        glReadBuffer_(GL_NONE);
+        glGenTextures_(1, &VX.color_texture);
+        glBindTexture_(GL_TEXTURE_2D, VX.color_texture);
+        glTexImage2D_(GL_TEXTURE_2D, 0, AP_RGBA16F, w, h, 0, GL_RGBA, AP_HALF_FLOAT, NULL);
+        glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
+        glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
+        glGenFramebuffers_(1, &VX.color_fbo);
+        glBindFramebuffer_(GL_FRAMEBUFFER, VX.color_fbo);
+        glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, VX.color_texture, 0);
+        VX.copy_w = w, VX.copy_h = h;
+        VX.depth_serial = VX.color_serial = 0;
+    }
+    bool depth = VX.depth_serial != vx_scene_serial;
+    color = color && VX.color_serial != vx_scene_serial;
+    if (depth || color) {
+        glBindFramebuffer_(AP_READ_FRAMEBUFFER, P.scene.fbo);
+        if (depth) {
+            glBindFramebuffer_(AP_DRAW_FRAMEBUFFER, VX.depth_fbo);
+            glBlitFramebuffer_(0, 0, w, h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+            VX.depth_serial = vx_scene_serial;
+        }
+        if (color) {
+            glReadBuffer_(GL_COLOR_ATTACHMENT0);
+            glBindFramebuffer_(AP_DRAW_FRAMEBUFFER, VX.color_fbo);
+            glBlitFramebuffer_(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            VX.color_serial = vx_scene_serial;
+        }
+    }
+    glBindFramebuffer_(GL_FRAMEBUFFER, P.scene.fbo);
+    static const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1};
+    glDrawBuffers_(2, both);
+}
+/* Draws the vertices collected with a texture and how they shine. */
+static void vx_flush(GLuint texture, float glow, float lit, float soft, float distort) {
+    if (!VX.vert_count)
+        return;
+    if (!vx_build()) {
+        VX.vert_count = 0;
+        return;
+    }
+    if (distort > 0 && !P.active) { /* nothing to bend without the effects' picture */
+        VX.vert_count = 0;
+        return;
+    }
+    flush3();
+    vx_copy(distort > 0);
+    glUseProgram_(VX.program);
+    glUniformMatrix4fv_(VX.u_viewproj, 1, GL_FALSE, A.viewproj);
+    glUniform1i_(VX.u_texture, 0);
+    glUniform1i_(VX.u_depth, 1);
+    glUniform1i_(VX.u_scene, 2);
+    glActiveTexture_(GL_TEXTURE0);
+    glBindTexture_(GL_TEXTURE_2D, texture ? texture : white());
+    glActiveTexture_(GL_TEXTURE1);
+    glBindTexture_(GL_TEXTURE_2D, P.active ? VX.depth_texture : 0);
+    glActiveTexture_(GL_TEXTURE2);
+    glBindTexture_(GL_TEXTURE_2D, P.active ? VX.color_texture : 0);
+    glActiveTexture_(GL_TEXTURE0);
+    float near = 0.05f, far = 1000;
+    bool perspective = A.proj3[11] != 0;
+    if (perspective)
+        near = A.proj3[14] / (A.proj3[10] - 1), far = A.proj3[14] / (A.proj3[10] + 1);
+    else
+        near = (A.proj3[14] + 1) / A.proj3[10], far = (A.proj3[14] - 1) / A.proj3[10];
+    glUniform1f_(VX.u_near, near);
+    glUniform1f_(VX.u_far, far);
+    glUniform1i_(VX.u_perspective, perspective);
+    glUniform1i_(VX.u_has_depth, P.active);
+    glUniform2f_(VX.u_screen, P.active ? (float)P.width : (float)A.view_w,
+                 P.active ? (float)P.height : (float)A.view_h);
+    glUniform1f_(VX.u_soft, soft);
+    glUniform1f_(VX.u_lit, A.lighting ? lit : 0);
+    glUniform1f_(VX.u_glow, glow);
+    glUniform1f_(VX.u_distort, distort);
+    glUniform1f_(VX.u_time, (float)A.time);
+    glUniform1i_(VX.u_hdr, P.active);
+    glUniform3fv_(VX.u_eye, 1, A.eye);
+    float right[3] = {A.view[0], A.view[4], A.view[8]}, up[3] = {A.view[1], A.view[5], A.view[9]};
+    glUniform3fv_(VX.u_right, 1, right);
+    glUniform3fv_(VX.u_up, 1, up);
+    glUniform3fv_(VX.u_ambient, 1, A.ambient);
+    float direction[3] = {A.sun_direction[0], A.sun_direction[1], A.sun_direction[2]};
+    v3_normalize(direction);
+    glUniform3fv_(VX.u_sun_direction, 1, direction);
+    float sun[3];
+    for (int i = 0; i < 3; i++)
+        sun[i] = to_linear(A.sun_color[i]) * A.sun_strength;
+    glUniform3fv_(VX.u_sun_light, 1, sun);
+    float positions[AP_MAX_LIGHTS * 4], colors[AP_MAX_LIGHTS * 3];
+    int count = 0;
+    for (int i = 0; i < AP_MAX_LIGHTS; i++)
+        if (A.light_on[i]) {
+            memcpy(positions + count * 4, A.light_position[i], 4 * sizeof(float));
+            memcpy(colors + count * 3, A.light_color[i], 3 * sizeof(float));
+            count++;
+        }
+    glUniform1i_(VX.u_light_count, count);
+    if (count) {
+        glUniform4fv_(VX.u_light_position, count, positions);
+        glUniform3fv_(VX.u_light_color, count, colors);
+    }
+    float top[3] = {0, 0, 0}, side[3] = {0, 0, 0}, bottom[3] = {0, 0, 0};
+    if (ap_sky_on())
+        for (int i = 0; i < 3; i++) {
+            float k = sky_values[SKY_AMBIENT];
+            top[i] = sky_values[SKY_ZENITH + i] * k;
+            side[i] = sky_values[SKY_HORIZON + i] * k;
+            bottom[i] = sky_values[SKY_GROUND + i] * k;
+        }
+    glUniform3fv_(VX.u_sky_top, 1, top);
+    glUniform3fv_(VX.u_sky_side, 1, side);
+    glUniform3fv_(VX.u_sky_bottom, 1, bottom);
+    glUniform3fv_(VX.u_fog_color, 1, A.fog_color);
+    glUniform2f_(VX.u_fog_range, A.fog_start, A.fog_end);
+    glDepthMask_(GL_FALSE);
+    glDisable_(GL_CULL_FACE);
+    glEnable_(GL_BLEND);
+    glBlendFuncSeparate_(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glColorMaski_(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glBindVertexArray_(VX.vao);
+    glBindBuffer_(GL_ARRAY_BUFFER, VX.vbo);
+    if (VX.vert_count > VX.vbo_capacity) {
+        VX.vbo_capacity = VX.vert_capacity;
+        glBufferData_(GL_ARRAY_BUFFER, (ptrdiff_t)VX.vbo_capacity * sizeof(VxVertex), NULL,
+                      GL_STREAM_DRAW);
+    } else
+        glBufferData_(GL_ARRAY_BUFFER, (ptrdiff_t)VX.vbo_capacity * sizeof(VxVertex), NULL,
+                      GL_STREAM_DRAW);
+    glBufferSubData_(GL_ARRAY_BUFFER, 0, (ptrdiff_t)VX.vert_count * sizeof(VxVertex), VX.verts);
+    glDrawArrays_(GL_TRIANGLES, 0, VX.vert_count);
+    glBindVertexArray_(0);
+    glColorMaski_(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask_(A.depth_writing ? GL_TRUE : GL_FALSE);
+    if (A.culling)
+        glEnable_(GL_CULL_FACE);
+    use_blend(A.blend);
+    VX.vert_count = 0;
+    vx_scene_serial++; /* what is behind later particles changed */
+}
+static void vx_frame_uv(const VxEmitter *e, float frame, float *uv) {
+    int columns = (int)fmaxf(e->s[V_COLUMNS], 1), rows = (int)fmaxf(e->s[V_ROWS], 1);
+    int index = (int)frame;
+    float w = 1.0f / columns, h = 1.0f / rows;
+    uv[0] = (index % columns) * w, uv[1] = ((index / columns) % rows) * h;
+    uv[2] = uv[0] + w, uv[3] = uv[1] + h;
+}
+/* The frame (with a fraction to blend toward the next) a particle shows. */
+static float vx_frame(const VxEmitter *e, const VxParticle *p) {
+    float frames = fmaxf(e->s[V_FRAMES], 1);
+    switch ((int)e->s[V_FRAME_MODE]) {
+    case 1:
+        return floorf(p->seed * frames);
+    case 2:
+        return fmodf(p->age * e->s[V_FRAME_RATE] + p->seed * frames, frames);
+    default:
+        return fminf(p->age / p->life, 0.9999f) * (frames - 1);
+    }
+}
+/* The color of a particle now: linear, its brightness included. */
+static void vx_color(const VxEmitter *e, const VxParticle *p, float t, float *out, bool linear) {
+    float c[5];
+    vx_gradient((const float (*)[6])e->colors[0], e->color_keys[0], t, c);
+    if (e->color_keys[1] > 0) {
+        float d[5];
+        vx_gradient((const float (*)[6])e->colors[1], e->color_keys[1], t, d);
+        for (int i = 0; i < 5; i++)
+            c[i] += (d[i] - c[i]) * p->pick;
+    }
+    float k = e->s[V_INTENSITY] * p->shade * c[4];
+    for (int i = 0; i < 3; i++)
+        out[i] = linear ? vx_linear(c[i]) * k : fminf(c[i] * k, 1);
+    out[3] = fminf(fmaxf(c[3], 0), 1);
+}
+static void vx_world_of(const VxEmitter *e, const float *p, float *out) {
+    if (e->s[V_LOCAL] > 0.5f) {
+        float v4[4] = {p[0], p[1], p[2], 1}, o[4];
+        m4_transform(o, e->matrix, v4);
+        out[0] = o[0], out[1] = o[1], out[2] = o[2];
+    } else
+        out[0] = p[0], out[1] = p[1], out[2] = p[2];
+}
+static float *vx_sort_keys;
+static int vx_by_distance(const void *a, const void *b) {
+    float x = vx_sort_keys[*(const int *)a], y = vx_sort_keys[*(const int *)b];
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+/* Appends a ribbon through `n` points (each x, y, z, then width, then linear r, g, b, a, then
+   along: 9 floats) facing the camera. With `edges`, the ribbon instead runs between each
+   point and its pair in `edges` (3 floats a point). */
+static void vx_ribbon(const float *pts, int n, const float *edges, float seed) {
+    if (n < 2)
+        return;
+    VxVertex *v = vx_room((n - 1) * 6);
+    for (int i = 0; i < n - 1; i++) {
+        float side[2][2][3]; /* for both ends: the two corners */
+        for (int k = 0; k < 2; k++) {
+            int j = i + k;
+            const float *q = pts + j * 9;
+            if (edges) {
+                memcpy(side[k][0], q, 3 * sizeof(float));
+                memcpy(side[k][1], edges + j * 3, 3 * sizeof(float));
+                continue;
+            }
+            const float *a = pts + (j > 0 ? j - 1 : j) * 9, *b = pts + (j < n - 1 ? j + 1 : j) * 9;
+            float tangent[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+            float view[3] = {A.eye[0] - q[0], A.eye[1] - q[1], A.eye[2] - q[2]};
+            float s[3];
+            v3_cross(s, tangent, view);
+            float len = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+            if (len < 1e-8f)
+                s[0] = 1, s[1] = s[2] = 0, len = 1;
+            float half = q[3] * 0.5f / len;
+            for (int c = 0; c < 3; c++)
+                side[k][0][c] = q[c] - s[c] * half, side[k][1][c] = q[c] + s[c] * half;
+        }
+        static const int corner[6][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+        for (int c = 0; c < 6; c++) {
+            int end = corner[c][0], across = corner[c][1];
+            const float *q = pts + (i + end) * 9;
+            VxVertex *o = &v[i * 6 + c];
+            o->x = side[end][across][0], o->y = side[end][across][1], o->z = side[end][across][2];
+            o->u0 = o->u1 = q[8];
+            o->v0 = o->v1 = (float)across;
+            o->r = q[4], o->g = q[5], o->b = q[6], o->a = q[7];
+            o->blend = 0, o->lx = 0, o->ly = across ? 0.8f : -0.8f, o->seed = seed;
+        }
+    }
+}
+/* Draws an emitter's particles in 3D, sorted far to near when they cover what is behind. */
+void ap_vfx_draw(long id) {
+    VxEmitter *e = vx_emitter(id);
+    if (!e || !e->count || !in3d() || A.shadow_pass)
+        return;
+    Texture *texture = texture_of(e->texture);
+    const float *s = e->s;
+    int n = e->count;
+    if (n > VX.order_capacity) {
+        VX.order_capacity = n * 2;
+        VX.order = realloc(VX.order, (size_t)VX.order_capacity * sizeof(int));
+        VX.keys = realloc(VX.keys, (size_t)VX.order_capacity * sizeof(float));
+    }
+    float forward[3] = {-A.view[2], -A.view[6], -A.view[10]};
+    for (int i = 0; i < n; i++) {
+        float w[3];
+        vx_world_of(e, e->items[i].p, w);
+        VX.order[i] = i;
+        VX.keys[i] = (w[0] - A.eye[0]) * forward[0] + (w[1] - A.eye[1]) * forward[1] +
+                     (w[2] - A.eye[2]) * forward[2];
+    }
+    if (s[V_SORT] > 0.5f && s[V_GLOW] < 0.999f) {
+        vx_sort_keys = VX.keys;
+        qsort(VX.order, (size_t)n, sizeof(int), vx_by_distance);
+    }
+    float right[3] = {A.view[0], A.view[4], A.view[8]}, up[3] = {A.view[1], A.view[5], A.view[9]};
+    int facing = (int)s[V_FACING];
+    float plane_x[3] = {e->matrix[0], e->matrix[1], e->matrix[2]};
+    float plane_y[3] = {e->matrix[8], e->matrix[9], e->matrix[10]};
+    v3_normalize(plane_x);
+    v3_normalize(plane_y);
+    int points = e->trail_points;
+    for (int k = 0; k < n; k++) {
+        const VxParticle *p = &e->items[VX.order[k]];
+        float t = p->age / p->life;
+        float color[4];
+        vx_color(e, p, t, color, true);
+        if (color[3] <= 0.001f)
+            continue;
+        float size = p->size * vx_curve((const float (*)[2])e->sizes, e->size_keys, t);
+        float w[3];
+        vx_world_of(e, p->p, w);
+        if (points > 1 && p->trail_count > 1) {
+            float buffer[(VX_TRAIL_POINTS + 1) * 9];
+            const float *ring = e->trails + (size_t)VX.order[k] * points * 3;
+            int count = 0;
+            for (int j = 0; j <= p->trail_count; j++) {
+                float q[3];
+                if (j == 0)
+                    memcpy(q, w, sizeof q);
+                else {
+                    int at = ((p->trail_head - (j - 1)) % points + points) % points;
+                    vx_world_of(e, ring + at * 3, q);
+                    if (j == 1) {
+                        float d = (q[0] - w[0]) * (q[0] - w[0]) + (q[1] - w[1]) * (q[1] - w[1]) +
+                                  (q[2] - w[2]) * (q[2] - w[2]);
+                        if (d < 1e-8f)
+                            continue;
+                    }
+                }
+                float along = (float)j / p->trail_count;
+                float *o = buffer + count * 9;
+                memcpy(o, q, sizeof q);
+                o[3] = size * s[V_TRAIL_WIDTH] * (1 - along * 0.85f);
+                o[4] = color[0], o[5] = color[1], o[6] = color[2];
+                o[7] = color[3] * (1 - along) * (1 - along);
+                o[8] = 0.5f;
+                count++;
+            }
+            vx_ribbon(buffer, count, NULL, p->seed);
+        }
+        float frame = vx_frame(e, p);
+        float uv[4], uv2[4];
+        vx_frame_uv(e, frame, uv);
+        float next = floorf(frame) + 1;
+        if ((int)s[V_FRAME_MODE] == 2 && next >= fmaxf(s[V_FRAMES], 1))
+            next = 0;
+        vx_frame_uv(e, fminf(next, fmaxf(s[V_FRAMES], 1) - 1), uv2);
+        float blend = (int)s[V_FRAME_MODE] == 1 ? 0 : frame - floorf(frame);
+        if (texture && texture->flipped) {
+            uv[1] = 1 - uv[1], uv[3] = 1 - uv[3], uv2[1] = 1 - uv2[1], uv2[3] = 1 - uv2[3];
+        }
+        /* the quad's two axes, each half its extent */
+        float ax[3], ay[3];
+        float hw = size * 0.5f * s[V_ASPECT], hh = size * 0.5f;
+        float center[3] = {w[0], w[1], w[2]};
+        float angle = p->angle * 3.14159265f / 180.0f, ca = cosf(angle), sa = sinf(angle);
+        const float *bx = right, *by = up;
+        float gx[3], gy[3];
+        if (facing == 1) {
+            float vel[3] = {p->v[0], p->v[1], p->v[2]};
+            if (e->s[V_LOCAL] > 0.5f)
+                vx_direction(e, p->v, vel);
+            float speed = sqrtf(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+            if (speed > 1e-5f) {
+                float dir[3] = {vel[0] / speed, vel[1] / speed, vel[2] / speed};
+                float view[3] = {A.eye[0] - w[0], A.eye[1] - w[1], A.eye[2] - w[2]};
+                float side[3];
+                v3_cross(side, dir, view);
+                v3_normalize(side);
+                float length = size + speed * s[V_STRETCH];
+                for (int c = 0; c < 3; c++) {
+                    ax[c] = dir[c] * length * 0.5f;
+                    ay[c] = side[c] * hw;
+                    center[c] = w[c] - dir[c] * (length - size) * 0.5f;
+                }
+                goto emit;
+            }
+        } else if (facing == 2) {
+            gx[0] = 1, gx[1] = 0, gx[2] = 0, gy[0] = 0, gy[1] = 0, gy[2] = -1;
+            bx = gx, by = gy;
+        } else if (facing == 3) {
+            float view[3] = {A.eye[0] - w[0], 0, A.eye[2] - w[2]};
+            float yaxis[3] = {0, 1, 0};
+            v3_cross(gx, yaxis, view);
+            v3_normalize(gx);
+            gy[0] = 0, gy[1] = 1, gy[2] = 0;
+            bx = gx, by = gy;
+        } else if (facing == 4) {
+            bx = plane_x, by = plane_y;
+        }
+        for (int c = 0; c < 3; c++) {
+            ax[c] = (bx[c] * ca + by[c] * sa) * hw;
+            ay[c] = (by[c] * ca - bx[c] * sa) * hh;
+        }
+    emit:;
+        static const float corners[6][2] = {{-1, 1}, {1, -1}, {1, 1}, {-1, 1}, {-1, -1}, {1, -1}};
+        VxVertex *v = vx_room(6);
+        /* corner directions on screen, for the lighting of round puffs */
+        float sx_ = 0, sy_ = 0, tx_ = 0, ty_ = 0;
+        float lax = sqrtf(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
+        float lay = sqrtf(ay[0] * ay[0] + ay[1] * ay[1] + ay[2] * ay[2]);
+        if (lax > 1e-8f && lay > 1e-8f) {
+            sx_ = (ax[0] * right[0] + ax[1] * right[1] + ax[2] * right[2]) / lax;
+            sy_ = (ax[0] * up[0] + ax[1] * up[1] + ax[2] * up[2]) / lax;
+            tx_ = (ay[0] * right[0] + ay[1] * right[1] + ay[2] * right[2]) / lay;
+            ty_ = (ay[0] * up[0] + ay[1] * up[1] + ay[2] * up[2]) / lay;
+        }
+        for (int c = 0; c < 6; c++) {
+            float cx = corners[c][0], cy = corners[c][1];
+            VxVertex *o = &v[c];
+            o->x = center[0] + ax[0] * cx + ay[0] * cy;
+            o->y = center[1] + ax[1] * cx + ay[1] * cy;
+            o->z = center[2] + ax[2] * cx + ay[2] * cy;
+            float u = cx * 0.5f + 0.5f, vv = 0.5f - cy * 0.5f;
+            o->u0 = uv[0] + (uv[2] - uv[0]) * u, o->v0 = uv[1] + (uv[3] - uv[1]) * vv;
+            o->u1 = uv2[0] + (uv2[2] - uv2[0]) * u, o->v1 = uv2[1] + (uv2[3] - uv2[1]) * vv;
+            o->r = color[0], o->g = color[1], o->b = color[2], o->a = color[3];
+            o->blend = blend;
+            o->lx = sx_ * cx + tx_ * cy, o->ly = sy_ * cx + ty_ * cy;
+            o->seed = p->seed;
+        }
+    }
+    vx_flush(texture ? texture->id : 0, s[V_GLOW], s[V_LIT], s[V_SOFT], s[V_DISTORT]);
+}
+/* Draws an emitter's particles as copies of a mesh, tumbling, tinted by their colors. */
+void ap_vfx_draw_mesh(long id, long mesh_id, long material) {
+    VxEmitter *e = vx_emitter(id);
+    Mesh *mesh = mesh_of(mesh_id);
+    if (!e || !e->count || !mesh || !in3d())
+        return;
+    flush3();
+    int n = e->count;
+    if (n > A.instance_capacity) {
+        while (A.instance_capacity < n)
+            A.instance_capacity *= 2;
+        A.instance_data = realloc(A.instance_data, (size_t)A.instance_capacity * 20 * sizeof(float));
+    }
+    for (int i = 0; i < n; i++) {
+        const VxParticle *p = &e->items[i];
+        float t = p->age / p->life;
+        float color[4];
+        vx_color(e, p, t, color, false);
+        float size = p->size * vx_curve((const float (*)[2])e->sizes, e->size_keys, t);
+        float w[3];
+        vx_world_of(e, p->p, w);
+        float m[16], scaled[16], rot[16];
+        m4_identity(rot);
+        m4_rotate(rot, p->angle, p->axis[0], p->axis[1], p->axis[2]);
+        m4_identity(scaled);
+        m4_scale(scaled, size, size, size);
+        m4_multiply(m, rot, scaled);
+        m[12] = w[0], m[13] = w[1], m[14] = w[2];
+        float *out = A.instance_data + i * 20;
+        memcpy(out, m, sizeof m);
+        out[16] = color[0], out[17] = color[1], out[18] = color[2], out[19] = color[3];
+    }
+    glBindBuffer_(GL_ARRAY_BUFFER, A.instance_vbo);
+    glBufferData_(GL_ARRAY_BUFFER, (ptrdiff_t)A.instance_capacity * 20 * sizeof(float), NULL,
+                  GL_STREAM_DRAW);
+    glBufferSubData_(GL_ARRAY_BUFFER, 0, (ptrdiff_t)n * 20 * sizeof(float), A.instance_data);
+    static const unsigned char tint[4] = {255, 255, 255, 255};
+    float identity[16];
+    m4_identity(identity);
+    Draw3 d = {identity, white(), tint, true, true, false, material_of(material)};
+    draw_mesh(mesh, &d, n);
+}
+/* Draws an emitter's particles in 2D: units are `scale` pixels, y up becomes y down. */
+void ap_vfx_draw2d(long id, double scale) {
+    VxEmitter *e = vx_emitter(id);
+    if (!e || !e->count || !ready())
+        return;
+    Texture *texture = texture_of(e->texture);
+    GLuint gl = texture ? texture->id : white();
+    const float *s = e->s;
+    float k = (float)scale;
+    flush();
+    /* glowing particles add their light; the others cover what is behind */
+    use_blend(s[V_GLOW] >= 0.5f ? 1 : 0);
+    int facing = (int)s[V_FACING];
+    for (int i = 0; i < e->count; i++) {
+        const VxParticle *p = &e->items[i];
+        float t = p->age / p->life;
+        float color[4];
+        vx_color(e, p, t, color, false);
+        if (color[3] <= 0.004f)
+            continue;
+        float size = p->size * vx_curve((const float (*)[2])e->sizes, e->size_keys, t) * k;
+        float w[3];
+        vx_world_of(e, p->p, w);
+        float x = w[0] * k, y = -w[1] * k;
+        float ax[2], ay[2];
+        float hw = size * 0.5f * s[V_ASPECT], hh = size * 0.5f;
+        float vx_ = p->v[0], vy_ = -p->v[1];
+        float speed = sqrtf(vx_ * vx_ + vy_ * vy_);
+        if (facing == 1 && speed > 1e-5f) {
+            float dx = vx_ / speed, dy = vy_ / speed;
+            float length = size + speed * k * s[V_STRETCH];
+            ax[0] = dx * length * 0.5f, ax[1] = dy * length * 0.5f;
+            ay[0] = -dy * hw, ay[1] = dx * hw;
+            x -= dx * (length - size) * 0.5f, y -= dy * (length - size) * 0.5f;
+        } else {
+            float a = -p->angle * 3.14159265f / 180.0f, ca = cosf(a), sa = sinf(a);
+            ax[0] = ca * hw, ax[1] = sa * hw;
+            ay[0] = -sa * hh, ay[1] = ca * hh;
+            if (facing == 2) /* flat on the ground: seen from the side, squashed */
+                ax[1] *= 0.3f, ay[1] *= 0.3f;
+        }
+        float uv[4];
+        vx_frame_uv(e, roundf(vx_frame(e, p)), uv);
+        float xy[8] = {x - ax[0] - ay[0], y - ax[1] - ay[1], x + ax[0] - ay[0], y + ax[1] - ay[1],
+                       x + ax[0] + ay[0], y + ax[1] + ay[1], x - ax[0] + ay[0], y - ax[1] + ay[1]};
+        float uvs[8] = {uv[0], uv[1], uv[2], uv[1], uv[2], uv[3], uv[0], uv[3]};
+        unsigned char rgba[4] = {(unsigned char)(fminf(color[0], 1) * 255),
+                                 (unsigned char)(fminf(color[1], 1) * 255),
+                                 (unsigned char)(fminf(color[2], 1) * 255),
+                                 (unsigned char)(color[3] * 255)};
+        quad(gl, xy, uvs, rgba);
+    }
+    flush();
+    use_blend(A.blend);
+}
+
+/* --- Trails -------------------------------------------------------------------------------- */
+static VxTrail *vx_trail(long id) {
+    if (id <= 0 || id >= VX_MAX_TRAILS || !VX.trails[id].used)
+        return NULL;
+    return &VX.trails[id];
+}
+long ap_trail_new(void) {
+    for (int i = 1; i < VX_MAX_TRAILS; i++)
+        if (!VX.trails[i].used) {
+            VxTrail *t = &VX.trails[i];
+            memset(t, 0, sizeof *t);
+            t->used = true;
+            t->s[T_LIFE] = 0.3f, t->s[T_WIDTH] = 0.2f, t->s[T_GLOW] = 1, t->s[T_INTENSITY] = 1;
+            t->s[T_MIN_DISTANCE] = 0.02f, t->s[T_TAPER] = 0, t->s[T_SMOOTH] = 4;
+            return i;
+        }
+    fail("too many trails (%d)", VX_MAX_TRAILS - 1);
+    return 0;
+}
+void ap_trail_free(long id) {
+    VxTrail *t = vx_trail(id);
+    if (t)
+        memset(t, 0, sizeof *t);
+}
+void ap_trail_settings(long id, const double *values, long count) {
+    VxTrail *t = vx_trail(id);
+    if (!t || !values)
+        return;
+    for (long i = 0; i < count && i < T_COUNT; i++)
+        t->s[i] = (float)values[i];
+}
+void ap_trail_colors(long id, const double *values, long count) {
+    VxTrail *t = vx_trail(id);
+    if (!t || !values)
+        return;
+    int keys = (int)(count / 6);
+    if (keys > VX_KEYS)
+        keys = VX_KEYS;
+    for (int k = 0; k < keys; k++)
+        for (int c = 0; c < 6; c++)
+            t->colors[k][c] = (float)values[k * 6 + c];
+    t->color_keys = keys;
+}
+void ap_trail_texture(long id, long texture) {
+    VxTrail *t = vx_trail(id);
+    if (t)
+        t->texture = (int)texture;
+}
+/* The trail's head is now here (and, for a blade, its other edge there). */
+void ap_trail_add(long id, double x, double y, double z, double x2, double y2, double z2) {
+    VxTrail *t = vx_trail(id);
+    if (!t)
+        return;
+    float q[7] = {(float)x, (float)y, (float)z, (float)x2, (float)y2, (float)z2, 0};
+    if (t->count >= 2) {
+        /* while the head has not moved far from the point before it, it only moves */
+        const float *b = t->points[1];
+        float d = sqrtf((q[0] - b[0]) * (q[0] - b[0]) + (q[1] - b[1]) * (q[1] - b[1]) +
+                        (q[2] - b[2]) * (q[2] - b[2]));
+        float d2 = sqrtf((q[3] - b[3]) * (q[3] - b[3]) + (q[4] - b[4]) * (q[4] - b[4]) +
+                         (q[5] - b[5]) * (q[5] - b[5]));
+        if (fmaxf(d, d2) < t->s[T_MIN_DISTANCE]) {
+            memcpy(t->points[0], q, sizeof q);
+            return;
+        }
+    }
+    int keep = t->count < VX_TRAIL_SAMPLES ? t->count : VX_TRAIL_SAMPLES - 1;
+    memmove(t->points[1], t->points[0], (size_t)keep * sizeof t->points[0]);
+    memcpy(t->points[0], q, sizeof q);
+    t->count = keep + 1;
+}
+void ap_trail_update(long id, double dt) {
+    VxTrail *t = vx_trail(id);
+    if (!t)
+        return;
+    for (int i = 0; i < t->count; i++)
+        t->points[i][6] += (float)dt;
+    while (t->count > 0 && t->points[t->count - 1][6] > t->s[T_LIFE])
+        t->count--;
+}
+void ap_trail_clear(long id) {
+    VxTrail *t = vx_trail(id);
+    if (t)
+        t->count = 0;
+}
+long ap_trail_count(long id) {
+    VxTrail *t = vx_trail(id);
+    return t ? t->count : 0;
+}
+static void vx_catmull(const float *a, const float *b, const float *c, const float *d, float t,
+                       int n, float *out) {
+    float t2 = t * t, t3 = t2 * t;
+    for (int i = 0; i < n; i++)
+        out[i] = 0.5f * (2 * b[i] + (-a[i] + c[i]) * t + (2 * a[i] - 5 * b[i] + 4 * c[i] - d[i]) * t2 +
+                         (-a[i] + 3 * b[i] - 3 * c[i] + d[i]) * t3);
+}
+void ap_trail_draw(long id) {
+    VxTrail *t = vx_trail(id);
+    if (!t || t->count < 2 || !in3d() || A.shadow_pass)
+        return;
+    int steps = (int)fminf(fmaxf(t->s[T_SMOOTH], 1), 12);
+    int total = (t->count - 1) * steps + 1;
+    float *pts = malloc((size_t)total * 9 * sizeof(float));
+    float *edges = malloc((size_t)total * 3 * sizeof(float));
+    bool blade = t->s[T_BLADE] > 0.5f;
+    float life = fmaxf(t->s[T_LIFE], 1e-3f);
+    int at = 0;
+    for (int i = 0; i < t->count - 1; i++)
+        for (int k = 0; k < steps || (i == t->count - 2 && k == steps); k++) {
+            float f = (float)k / steps;
+            const float *a = t->points[i > 0 ? i - 1 : 0], *b = t->points[i], *c = t->points[i + 1],
+                        *d = t->points[i + 2 < t->count ? i + 2 : t->count - 1];
+            float q[7];
+            vx_catmull(a, b, c, d, f, 7, q);
+            float age = fminf(fmaxf(q[6] / life, 0), 1);
+            float color[5];
+            vx_gradient((const float (*)[6])t->colors, t->color_keys, age, color);
+            float *o = pts + at * 9;
+            o[0] = q[0], o[1] = q[1], o[2] = q[2];
+            o[3] = t->s[T_WIDTH] * (1 + (t->s[T_TAPER] - 1) * age);
+            for (int c2 = 0; c2 < 3; c2++)
+                o[4 + c2] = vx_linear(color[c2]) * t->s[T_INTENSITY] * color[4];
+            o[7] = color[3];
+            o[8] = age;
+            edges[at * 3] = q[3], edges[at * 3 + 1] = q[4], edges[at * 3 + 2] = q[5];
+            at++;
+        }
+    if (blade) /* the far edge narrows toward the end too */
+        for (int i = 0; i < at; i++) {
+            float k = 1 + (t->s[T_TAPER] - 1) * pts[i * 9 + 8];
+            for (int c = 0; c < 3; c++)
+                edges[i * 3 + c] = pts[i * 9 + c] + (edges[i * 3 + c] - pts[i * 9 + c]) * k;
+        }
+    vx_ribbon(pts, at, blade ? edges : NULL, 0.5f);
+    free(pts);
+    free(edges);
+    Texture *texture = texture_of(t->texture);
+    vx_flush(texture ? texture->id : 0, t->s[T_GLOW], t->s[T_LIT], t->s[T_SOFT], 0);
+}
+
+/* --- Lightning ----------------------------------------------------------------------------- */
+static void vx_bolt_points(unsigned *r, const float *from, const float *to, float jag, int depth,
+                           float *out, int *count, int capacity) {
+    /* midpoint displacement: each level halves the segments and the sideways reach */
+    int n = 1 << depth;
+    if (*count + n + 1 > capacity)
+        return;
+    float *pts = out + *count * 3;
+    for (int i = 0; i <= n; i++)
+        for (int c = 0; c < 3; c++)
+            pts[i * 3 + c] = from[c] + (to[c] - from[c]) * i / n;
+    float axis[3] = {to[0] - from[0], to[1] - from[1], to[2] - from[2]};
+    float length = sqrtf(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+    float reach = length * jag * 0.5f;
+    for (int step = n / 2; step >= 1; step /= 2) {
+        for (int i = step; i < n; i += step * 2) {
+            float *m = pts + i * 3, *a = pts + (i - step) * 3, *b = pts + (i + step) * 3;
+            float off[3];
+            vx_unit(r, off);
+            float along = (off[0] * axis[0] + off[1] * axis[1] + off[2] * axis[2]) / (length * length + 1e-9f);
+            for (int c = 0; c < 3; c++)
+                m[c] = (a[c] + b[c]) * 0.5f + (off[c] - axis[c] * along) * reach;
+        }
+        reach *= 0.5f;
+    }
+    *count += n + 1;
+}
+/* Lightning from one point to another: a jagged bolt with forks, glowing (`seed` picks the
+   shape: change it to flicker). */
+void ap_vfx_bolt(double x1, double y1, double z1, double x2, double y2, double z2, long seed,
+                 double jag, long branches, double width, double r, double g, double b,
+                 double intensity, long texture) {
+    if (!in3d() || A.shadow_pass)
+        return;
+    unsigned rng = 0x51ED270Bu ^ (unsigned)(seed * 2654435761u);
+    float from[3] = {(float)x1, (float)y1, (float)z1}, to[3] = {(float)x2, (float)y2, (float)z2};
+    float spine[65 * 3];
+    int count = 0;
+    vx_bolt_points(&rng, from, to, (float)jag, 6, spine, &count, 65);
+    float color[3] = {vx_linear((float)r), vx_linear((float)g), vx_linear((float)b)};
+    float len = sqrtf((to[0] - from[0]) * (to[0] - from[0]) + (to[1] - from[1]) * (to[1] - from[1]) +
+                      (to[2] - from[2]) * (to[2] - from[2]));
+    /* the bolt and its forks, each drawn wide and faint, then narrow and bright */
+    for (int branch = -1; branch < (int)branches; branch++) {
+        float pts[65 * 3];
+        int n = 0;
+        float thin = 1;
+        if (branch < 0) {
+            memcpy(pts, spine, (size_t)count * 3 * sizeof(float));
+            n = count;
+        } else {
+            int start = 4 + (int)(vx_random(&rng) * (count - 12));
+            float *origin = spine + start * 3;
+            float dir[3];
+            vx_unit(&rng, dir);
+            float ahead[3] = {to[0] - origin[0], to[1] - origin[1], to[2] - origin[2]};
+            float ahead_len = sqrtf(ahead[0] * ahead[0] + ahead[1] * ahead[1] + ahead[2] * ahead[2]) + 1e-6f;
+            float reach = len * vx_between(&rng, 0.15f, 0.35f);
+            float end[3];
+            for (int c = 0; c < 3; c++)
+                end[c] = origin[c] + (ahead[c] / ahead_len * 0.7f + dir[c] * 0.6f) * reach;
+            vx_bolt_points(&rng, origin, end, (float)jag * 1.2f, 4, pts, &n, 65);
+            thin = 0.5f;
+        }
+        float ribbon[65 * 9];
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < n; i++) {
+                float *o = ribbon + i * 9;
+                float along = (float)i / (n - 1);
+                float fade = branch < 0 ? 1 : 1 - along;
+                memcpy(o, pts + i * 3, 3 * sizeof(float));
+                if (pass == 0) {
+                    o[3] = (float)width * 7 * thin * (0.4f + 0.6f * fade);
+                    for (int c = 0; c < 3; c++)
+                        o[4 + c] = color[c] * (float)intensity * 0.35f;
+                    o[7] = fade;
+                } else {
+                    o[3] = (float)width * thin * (0.3f + 0.7f * fade);
+                    for (int c = 0; c < 3; c++)
+                        o[4 + c] = (color[c] * 0.5f + 0.5f) * (float)intensity * 2.5f;
+                    o[7] = fade;
+                }
+                o[8] = 0.5f;
+            }
+            vx_ribbon(ribbon, n, NULL, 0.5f);
+        }
+    }
+    Texture *t = texture_of(texture);
+    vx_flush(t ? t->id : 0, 1, 0, 0.1f, 0);
+}
+
+/* --- Sprites ------------------------------------------------------------------------------- */
+enum { SP_GLOW, SP_DOT, SP_SPARK, SP_SMOKE, SP_FIRE, SP_RING, SP_STAR, SP_FLARE, SP_SHARD,
+       SP_FLAKE, SP_CLOUD, SP_RUNE, SP_DROP, SP_BUBBLE, SP_TRAIL, SP_SLASH, SP_PIXEL, SP_COUNT };
+static float vx_smooth(float a, float b, float x) {
+    float t = fminf(fmaxf((x - a) / (b - a), 0), 1);
+    return t * t * (3 - 2 * t);
+}
+/* Distance from a point to a segment. */
+static float vx_segment(float px, float py, float ax, float ay, float bx, float by) {
+    float dx = bx - ax, dy = by - ay;
+    float t = fminf(fmaxf(((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy + 1e-9f), 0), 1);
+    float x = ax + dx * t - px, y = ay + dy * t - py;
+    return sqrtf(x * x + y * y);
+}
+/* One pixel of a sprite: x and y from -1 to 1 (y up), `frame` from 0 to 1 for flipbooks. */
+static void vx_sprite_pixel(int kind, float x, float y, float frame, unsigned seed, float pixel,
+                            float *rgba) {
+    float r = sqrtf(x * x + y * y);
+    float a = 0, light = 1;
+    switch (kind) {
+    case SP_GLOW:
+        a = powf(fmaxf(1 - r, 0), 2.2f) * 0.75f + expf(-r * r * 22) * 0.25f;
+        break;
+    case SP_DOT:
+        a = 1 - vx_smooth(0.62f, 0.98f, r);
+        break;
+    case SP_SPARK:
+        a = expf(-y * y * 30) * powf(fmaxf(1 - x * x, 0), 1.5f) + expf(-(x * x * 4 + y * y * 200)) * 0.5f;
+        break;
+    case SP_SMOKE:
+    case SP_CLOUD: {
+        float t = kind == SP_SMOKE ? frame : 0.3f;
+        float n = sc_fbm3p(x * 1.6f + 3, y * 1.6f + 7, t * 1.2f + (float)(seed % 97), 5, seed, 0);
+        float n2 = sc_fbm3p(x * 4 + 11, y * 4 - 5, t * 2.0f, 3, seed + 7, 0);
+        float edge = r + n * 0.45f + n2 * 0.1f;
+        float reach = kind == SP_SMOKE ? 0.7f + 0.12f * t : 0.72f;
+        float m = 1 - vx_smooth(reach - 0.35f, reach + 0.18f, edge);
+        float density = m * (0.75f + 0.5f * n + 0.25f * n2);
+        if (kind == SP_SMOKE) /* wisps thin out as the puff ages */
+            density -= t * 0.35f * (1 - m) + t * 0.2f * fmaxf(0, -n2);
+        a = fminf(fmaxf(density, 0), 1);
+        light = 0.8f + 0.2f * fminf(fmaxf(n * 2 + 0.5f, 0), 1);
+        break;
+    }
+    case SP_FIRE: {
+        float t = frame * 2.0f;
+        float n = sc_fbm3p(x * 2.2f, y * 1.6f - t * 2.5f, t * 0.7f, 5, seed, 0);
+        float n2 = sc_fbm3p(x * 5, y * 3.5f - t * 4, t, 3, seed + 3, 0);
+        float h = (y + 1) * 0.5f; /* 0 at the bottom, 1 at the top */
+        float width = 0.78f * powf(fmaxf(1 - h, 0), 0.6f) * vx_smooth(-0.1f, 0.3f, h) + 0.06f;
+        float sway = n * 0.35f * h;
+        float across = fabsf(x - sway) / (width + n2 * 0.12f + 0.02f);
+        float body = 1 - vx_smooth(0.45f, 1.0f, across);
+        body *= vx_smooth(0.0f, 0.18f, h + n * 0.1f) * (1 - vx_smooth(0.55f, 1.0f, h + n * 0.35f));
+        float heat = fminf(fmaxf(body * (0.75f + 0.55f * n + 0.3f * n2), 0), 1.2f);
+        a = fminf(heat * 1.4f, 1);
+        light = fminf(0.45f + heat * 0.75f, 1);
+        break;
+    }
+    case SP_RING:
+        a = expf(-powf((r - 0.8f) / 0.075f, 2)) + 0.18f * vx_smooth(0.2f, 0.8f, r) * (1 - vx_smooth(0.8f, 0.86f, r));
+        break;
+    case SP_STAR: {
+        float rays = expf(-fabsf(x) * 22) * expf(-fabsf(y) * 2.6f) + expf(-fabsf(y) * 22) * expf(-fabsf(x) * 2.6f);
+        float diag = (expf(-fabsf(x - y) * 26) + expf(-fabsf(x + y) * 26)) * expf(-r * 4.5f) * 0.5f;
+        a = (rays + diag) * fmaxf(1 - r, 0) + expf(-r * r * 40) + powf(fmaxf(1 - r, 0), 3) * 0.25f;
+        break;
+    }
+    case SP_FLARE: {
+        float angle = atan2f(y, x);
+        float rays = powf(fabsf(cosf(angle * 3)), 80) * powf(fmaxf(1 - r, 0), 2) * 0.8f;
+        float rays2 = powf(fabsf(cosf(angle * 3 + 0.52f)), 140) * powf(fmaxf(1 - r, 0), 3) * 0.4f;
+        float ring = expf(-powf((r - 0.62f) / 0.035f, 2)) * 0.22f;
+        a = expf(-r * r * 45) + powf(fmaxf(1 - r, 0), 4) * 0.45f + rays + rays2 + ring;
+        break;
+    }
+    case SP_SHARD: {
+        /* a convex shard: corners on an ellipse at random angles */
+        float corners[7][2];
+        unsigned s = seed * 747796405u + 2891336453u;
+        float angles[7];
+        for (int i = 0; i < 7; i++)
+            angles[i] = vx_random(&s) * 6.2831853f;
+        for (int i = 0; i < 7; i++)
+            for (int j = i + 1; j < 7; j++)
+                if (angles[j] < angles[i]) {
+                    float tmp = angles[i];
+                    angles[i] = angles[j], angles[j] = tmp;
+                }
+        for (int i = 0; i < 7; i++)
+            corners[i][0] = cosf(angles[i]) * 0.92f, corners[i][1] = sinf(angles[i]) * 0.6f;
+        float inside = 1e9f;
+        for (int i = 0; i < 7; i++) {
+            const float *p = corners[i], *q = corners[(i + 1) % 7];
+            float ex = q[0] - p[0], ey = q[1] - p[1];
+            float len = sqrtf(ex * ex + ey * ey) + 1e-6f;
+            float d = ((x - p[0]) * ey - (y - p[1]) * ex) / len; /* negative inside (ccw) */
+            inside = fminf(inside, -d);
+        }
+        a = fminf(fmaxf(inside / (pixel * 1.5f) + 0.5f, 0), 1);
+        light = 0.65f + 0.35f * (x * 0.6f + y * 0.8f > 0.1f ? 1.0f : 0.45f);
+        break;
+    }
+    case SP_FLAKE: {
+        float best = 1e9f;
+        for (int i = 0; i < 6; i++) {
+            float ang = i * 1.0471976f + 0.5236f, cx = cosf(ang), cy = sinf(ang);
+            best = fminf(best, vx_segment(x, y, 0, 0, cx * 0.92f, cy * 0.92f));
+            for (int side = -1; side <= 1; side += 2)
+                for (int k = 0; k < 2; k++) {
+                    float at = k ? 0.62f : 0.38f, len = k ? 0.2f : 0.28f;
+                    float bx = cx * at, by = cy * at, sa = ang + side * 0.8f;
+                    best = fminf(best, vx_segment(x, y, bx, by, bx + cosf(sa) * len, by + sinf(sa) * len));
+                }
+        }
+        a = 1 - vx_smooth(0.035f, 0.075f, best);
+        a = fmaxf(a, expf(-r * r * 30) * 0.6f);
+        break;
+    }
+    case SP_RUNE: {
+        float line = 1e9f;
+        line = fminf(line, fabsf(r - 0.94f));
+        line = fminf(line, fabsf(r - 0.84f) * 1.3f);
+        line = fminf(line, fabsf(r - 0.5f));
+        float angle = atan2f(y, x);
+        /* ticks between the outer rings */
+        float tick = fabsf(fmodf(angle / 6.2831853f * 48 + 48.5f, 1.0f) - 0.5f) * 6.2831853f / 48 * r;
+        if (r > 0.84f && r < 0.94f)
+            line = fminf(line, tick * 1.2f);
+        /* a six-pointed star */
+        for (int tri = 0; tri < 2; tri++)
+            for (int i = 0; i < 3; i++) {
+                float a0 = tri * 1.0472f + i * 2.0944f + 1.5708f, a1 = a0 + 2.0944f;
+                line = fminf(line, vx_segment(x, y, cosf(a0) * 0.84f, sinf(a0) * 0.84f, cosf(a1) * 0.84f,
+                                              sinf(a1) * 0.84f));
+            }
+        /* small circles at the points, and glyphs: short arcs */
+        for (int i = 0; i < 6; i++) {
+            float ang = i * 1.0472f + 1.5708f;
+            float cx = cosf(ang) * 0.67f, cy = sinf(ang) * 0.67f;
+            line = fminf(line, fabsf(sqrtf((x - cx) * (x - cx) + (y - cy) * (y - cy)) - 0.07f));
+        }
+        unsigned s = seed;
+        for (int i = 0; i < 12; i++) {
+            float start = vx_random(&s) * 6.2831853f, span = vx_between(&s, 0.1f, 0.35f);
+            float radius = vx_between(&s, 0.56f, 0.78f);
+            float rel = fmodf(angle - start + 12.566f, 6.2831853f);
+            if (rel < span)
+                line = fminf(line, fabsf(r - radius) * 1.4f);
+        }
+        a = 1 - vx_smooth(0.012f, 0.03f, line);
+        a = fmaxf(a, expf(-powf((line) / 0.06f, 2)) * 0.35f);
+        a *= 1 - vx_smooth(0.97f, 1.0f, r);
+        break;
+    }
+    case SP_DROP: {
+        float body = sqrtf(x * x + (y + 0.3f) * (y + 0.3f));
+        float cone = fabsf(x) - (0.9f - y) * 0.42f;
+        float shape = y > -0.3f ? fmaxf(cone, -0.0f) + fmaxf(body - 0.6f, -1.0f) * 0.0f : body - 0.55f;
+        if (y > -0.3f)
+            shape = fminf(body - 0.55f, fmaxf(cone, y - 0.9f));
+        a = (1 - vx_smooth(-0.02f, 0.03f, shape)) * 0.85f;
+        float spec = expf(-((x + 0.18f) * (x + 0.18f) + (y + 0.12f) * (y + 0.12f)) * 60);
+        light = 0.75f + 0.25f * (-x * 0.5f + 0.5f) + spec;
+        break;
+    }
+    case SP_BUBBLE: {
+        float rim = expf(-powf((r - 0.86f) / 0.07f, 2)) * 0.8f;
+        float spec = expf(-((x + 0.35f) * (x + 0.35f) + (y - 0.38f) * (y - 0.38f)) * 70);
+        a = (rim + 0.1f + spec) * (1 - vx_smooth(0.92f, 0.97f, r));
+        light = 1;
+        break;
+    }
+    case SP_TRAIL: { /* x along (-1 the head, 1 the tail), y across */
+        float n = sc_fbm3p(x * 3, y * 9, 0.5f, 3, seed, 0);
+        a = expf(-y * y * 4.5f) * (0.75f + 0.4f * n);
+        break;
+    }
+    case SP_SLASH: { /* y from -1 (the base) to 1 (the tip edge) */
+        float v = (y + 1) * 0.5f;
+        float n = sc_fbm3p(x * 2.5f, y * 14, 0.5f, 3, seed, 0);
+        float body = powf(v, 1.6f) * (0.6f + 0.55f * n) * (1 - vx_smooth(0.9f, 1.0f, v));
+        float edge = expf(-powf((v - 0.88f) / 0.035f, 2));
+        a = fminf(body * 0.75f + edge, 1);
+        break;
+    }
+    case SP_PIXEL:
+        a = fmaxf(fabsf(x), fabsf(y)) < 0.8f ? 1.0f : 0.0f;
+        break;
+    default:
+        a = 1 - r;
+        break;
+    }
+    a = fminf(fmaxf(a, 0), 1);
+    rgba[0] = rgba[1] = rgba[2] = fminf(fmaxf(light, 0), 1);
+    rgba[3] = a;
+}
+/* Paints a sprite for particles; flipbooks (smoke and fire) are 4 by 4 frames. Result 0 and 1:
+   its columns and rows of frames. */
+long ap_vfx_sprite(long kind, long size, long seed) {
+    if (!ready())
+        return 0;
+    if (kind < 0 || kind >= SP_COUNT) {
+        fail("there is no particle sprite %ld", kind);
+        return 0;
+    }
+    int frame = (int)(size > 8 ? (size > 512 ? 512 : size) : 8);
+    int grid = (kind == SP_SMOKE || kind == SP_FIRE) ? 4 : 1;
+    int w = frame * grid, h = frame * grid;
+    unsigned char *rgba = malloc((size_t)w * h * 4);
+    float pixel = 2.0f / frame;
+    for (int fy = 0; fy < grid; fy++)
+        for (int fx = 0; fx < grid; fx++) {
+            float t = grid > 1 ? (float)(fy * grid + fx) / (grid * grid - 1) : 0;
+            for (int py = 0; py < frame; py++)
+                for (int px = 0; px < frame; px++) {
+                    float x = ((px + 0.5f) / frame) * 2 - 1, y = 1 - ((py + 0.5f) / frame) * 2;
+                    float c[4];
+                    if (kind == SP_TRAIL || kind == SP_SLASH)
+                        vx_sprite_pixel((int)kind, x, -y, t, (unsigned)seed, pixel, c);
+                    else
+                        vx_sprite_pixel((int)kind, x, y, t, (unsigned)seed, pixel, c);
+                    if (grid > 1) /* frames fade at their borders so they never bleed */
+                        c[3] *= vx_smooth(1.0f, 0.93f, fmaxf(fabsf(x), fabsf(y)));
+                    unsigned char *o = rgba + ((size_t)(fy * frame + py) * w + fx * frame + px) * 4;
+                    for (int i = 0; i < 4; i++)
+                        o[i] = (unsigned char)(fminf(fmaxf(c[i], 0), 1) * 255 + 0.5f);
+                }
+        }
+    int id = texture_create(rgba, w, h, true);
+    free(rgba);
+    if (!id)
+        return 0;
+    glBindTexture_(GL_TEXTURE_2D, A.textures[id].id);
+    glGenerateMipmap_(GL_TEXTURE_2D);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, 0x2703 /* LINEAR_MIPMAP_LINEAR */);
+    A.result[0] = (float)grid, A.result[1] = (float)grid;
+    return id;
+}
+
+/* A point light whose color may be brighter than white (for flashes and fires with effects on). */
+void ap_light_glow(long index, double x, double y, double z, double r, double g, double b,
+                   double range) {
+    if (index < 0 || index >= AP_MAX_LIGHTS) {
+        fail("light index must be between 0 and %d", AP_MAX_LIGHTS - 1);
+        return;
+    }
+    A.light_on[index] = range > 0 && (r > 0 || g > 0 || b > 0);
+    A.light_position[index][0] = (float)x, A.light_position[index][1] = (float)y;
+    A.light_position[index][2] = (float)z, A.light_position[index][3] = (float)range;
+    A.light_color[index][0] = (float)fmax(r, 0), A.light_color[index][1] = (float)fmax(g, 0);
+    A.light_color[index][2] = (float)fmax(b, 0);
+}
+
+/* Which effect holds each point light and how much it wants it, so the brightest and briefest
+   get lights when there are too few. Owners are numbers from ap_vfx_light_owner(). */
+static long vx_light_owners[AP_MAX_LIGHTS];
+static double vx_light_wants[AP_MAX_LIGHTS];
+static long vx_light_next = 0;
+long ap_vfx_light_owner(void) {
+    return ++vx_light_next;
+}
+/* The light `owner` may use, of those in `mask` (a bit for each), wanting it `priority` much:
+   its index, or -1. A stronger want takes the weakest light held by another. */
+long ap_vfx_light_take(long owner, double priority, long mask) {
+    int weakest = -1;
+    for (int i = 0; i < AP_MAX_LIGHTS; i++) {
+        if (!(mask & (1L << i)))
+            continue;
+        if (vx_light_owners[i] == owner) {
+            vx_light_wants[i] = priority;
+            return i;
+        }
+        if (weakest >= 0 && vx_light_owners[weakest] == 0)
+            continue;
+        if (weakest < 0 || vx_light_owners[i] == 0 || vx_light_wants[i] < vx_light_wants[weakest])
+            weakest = i;
+    }
+    if (weakest < 0 || (vx_light_owners[weakest] != 0 && vx_light_wants[weakest] >= priority))
+        return -1;
+    vx_light_owners[weakest] = owner;
+    vx_light_wants[weakest] = priority;
+    return weakest;
+}
+/* Gives a light back, if `owner` still holds it, and puts it out. */
+void ap_vfx_light_give(long slot, long owner) {
+    if (slot < 0 || slot >= AP_MAX_LIGHTS || vx_light_owners[slot] != owner)
+        return;
+    vx_light_owners[slot] = 0;
+    A.light_on[slot] = false;
+}
+
+static void vfx_close(void) {
+    for (int i = 0; i < AP_MAX_LIGHTS; i++)
+        vx_light_owners[i] = 0;
+    for (int i = 1; i < VX_MAX_EMITTERS; i++)
+        if (VX.emitters[i].used) {
+            free(VX.emitters[i].items);
+            free(VX.emitters[i].trails);
+        }
+    if (VX.program) {
+        glDeleteProgram_(VX.program);
+        glDeleteVertexArrays_(1, &VX.vao);
+        glDeleteBuffers_(1, &VX.vbo);
+    }
+    if (VX.depth_fbo) {
+        glDeleteFramebuffers_(1, &VX.depth_fbo);
+        glDeleteTextures_(1, &VX.depth_texture);
+        glDeleteFramebuffers_(1, &VX.color_fbo);
+        glDeleteTextures_(1, &VX.color_texture);
+    }
+    free(VX.verts);
+    free(VX.order);
+    free(VX.keys);
+    memset(&VX, 0, sizeof VX);
 }
 
 /* --- Models -------------------------------------------------------------------------------- */
