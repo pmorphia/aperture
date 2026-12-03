@@ -12,7 +12,7 @@ bodies and pathfinding, sound placed in space and streamed music, and what
 fighting games and other frame-exact games need: fixed-step ticks, input history with motion
 inputs, frame data, hitstop, camera shake, and debug drawing. Drawn with OpenGL through SDL3.
 
-Aperture is currently in its **beta** phase: version **2.8 (beta-8)**.
+Aperture is currently in its **beta** phase: version **2.9 (beta-9)**.
 
 ```flywheel
 import aperture as ap

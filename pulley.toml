@@ -1,7 +1,7 @@
 [package]
 name = "aperture"
 author = "polymorphia"
-version = "2.8"
+version = "2.9"
 description = "2D and 3D games in Flywheel: window, input, sprites, text, meshes, glTF models with animation, PBR materials, shadows, instancing, a sky with day and night, post-processing (sun rays, volumetric light, bloom, ambient occlusion, depth of field), passes for custom post-processing (captured light, depth, normals, and object marks), models sculpted in code (smoothly blended shapes with painted colors, meshed with shaded creases; skinned bodies that bend with a rig; procedural materials wrapped on by position; turntable pictures), animation in code (rigs, clips, blend spaces, layers, IK, hair and cloth physics, procedural walking for any number of legs), collision worlds with walking bodies, pathfinding (navigation grids over collision worlds, A* paths smoothed to corners, costs, followers), sound in space and streamed Ogg music, fixed-step ticks, input history with motion inputs, frame data, hitstop, shake, debug drawing"
 main = "aperture.fw"
 license = "MIT"
