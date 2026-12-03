@@ -1,0 +1,302 @@
+# A meadow where everything is sculpted in code: no modelling program, no imported files, no
+# textures from disk. It shows the beta-9 tools working together:
+#
+#   - Shape and ap.sculpt: smooth blends, carving, lathes, extrusions, tubes, mirrors, noise,
+#     and painted colors and patterns, meshed with soft creases and worn edges
+#   - surface(): procedural materials (stone, bark, wood, ground, plaster) wrapped on by
+#     position, so sculpted meshes need no texture coordinates
+#   - Rig.skin(): one smooth body that bends at every joint, on the new sculpted humanoid()
+#     and on a fox built here bone by bone
+#   - Gait: feet that plant where they land, step in turns (left and right; diagonal pairs for
+#     four legs), with the body bobbing, sinking, and leaning, and arms swinging
+#   - turntable(): pictures from all around, for checking a model without playing
+#
+# WASD or the left stick walks (Shift runs), the arrow keys or the mouse (right button held)
+# turn the camera, the wheel zooms. T saves a turntable of the hero and the fox, B shows the
+# bones.
+#
+#     flywheel examples/beta-9-sculpting.fw
+#     flywheel examples/beta-9-sculpting.fw -- autopilot     # walks itself around, for demos
+import "../aperture.fw" as ap
+import math
+import os
+
+ap.open("Aperture beta-9: sculpting", 1280, 720, ap.RESIZABLE)
+ap.shadows(true, 2048, 0.8)
+ap.shadow_softness(2)
+var autopilot = os.args().contains("autopilot")
+var sky = ap.Sky()
+sky.time(16.5)
+ap.use_sky(sky)
+var fx = ap.Effects.preset("realistic")
+fx.bloom = 0.25
+fx.sunrays = 0.4
+ap.use_effects(fx)
+var s = ap.sculpt
+
+# --- Props -----------------------------------------------------------------------------------
+var ground = ap.plane(80, 80)
+var meadow = ap.surface("ground", ap.hex("#6f8f4e"), ap.hex("#7f9a52"), ap.hex("#8a7a62"), 0.35)
+
+# Boulders: a lumpy sphere, roughened twice (big swells, then fine cracks), worn on the edges.
+var stone = ap.surface("stone", ap.WHITE, null, null, 0.9)
+ap.Mesh[] rocks = []
+for i in 0..<3 do
+    var rock = s.ellipsoid(vector3(0.7, 0.45, 0.6)).displace(0.16, 0.5, "smooth", i + 1)
+    rock = rock.displace(0.035, 0.12, "ridged", i + 7).paint(ap.hex("#9a968c"))
+    rock = rock.fade(ap.hex("#5f7a3c"), 0.05, -0.2)               # moss creeping up from below
+    rocks.push(rock.mesh(80, 0.7, 0.5))
+end
+
+# A tree: a twisting trunk that splits into branches, under a canopy of lumpy blobs.
+var trunk_shape = s.tube([<vector3 0 -0.2 0>, <vector3 0.05 1 0.05>, <vector3 -0.05 2 0>, <vector3 0.1 2.8 0.1>],
+    [0.32, 0.2, 0.17, 0.12]).add(s.tube([<vector3 0 2 0>, <vector3 0.6 2.6 0.2>, <vector3 1 3.1 0.4>],
+    [0.14, 0.08, 0.05]), 0.12).add(s.tube([<vector3 0 2.2 0>, <vector3 -0.6 2.8 -0.2>, <vector3 -0.9 3.2 -0.5>],
+    [0.12, 0.07, 0.04]), 0.12).add(s.ellipsoid(<vector3 0.5 0.2 0.5>, <vector3 0 -0.05 0>), 0.3)
+var trunk = trunk_shape.displace(0.02, 0.08, "ridged").paint(ap.hex("#6b5440")).mesh(110, 0.7)
+var bark = ap.surface("bark", ap.WHITE, null, null, 1.5)
+var crown = s.join([s.sphere(0.9, <vector3 0 3.4 0>), s.sphere(0.7, <vector3 0.8 3.3 0.3>),
+    s.sphere(0.65, <vector3 -0.8 3.5 -0.3>), s.sphere(0.6, <vector3 0.2 4.0 -0.2>),
+    s.sphere(0.55, <vector3 -0.1 3.2 0.8>)], 0.35).displace(0.12, 0.35, "lumps", 3)
+var canopy = crown.paint(ap.hex("#4f7a34")).pattern(ap.hex("#6f9a3e"), "blotches", 0.5, 0.45, 0.2).fade(ap.hex("#3a5a2a"), 3.6, 2.6).mesh(90, 0.8)
+var leaves = ap.Material(ap.WHITE, 0, 0.85)
+leaves.sway(0.04, 1.2, false)
+
+# A vase on a lathe: one outline, spun, with a wall; painted bands.
+var vase = s.lathe([<vector2 0.12 0>, <vector2 0.22 0.1>, <vector2 0.26 0.3>, <vector2 0.16 0.55>,
+    <vector2 0.1 0.65>, <vector2 0.14 0.72>], 0.03).paint(ap.hex("#b86b45")).pattern(ap.hex("#e8d6b8"),
+    "stripes", 0.12, 0.25, 0.08).add(s.cylinder(0.12, 0.03, 0.01, <vector3 0 0.015 0>).paint(ap.hex("#b86b45")))
+var vase_mesh = vase.mesh(90, 0.6, 0.4)
+var clay = ap.surface("plaster", ap.WHITE, null, null, 2)
+
+# A signpost: an arrow outline pushed into depth with rounded edges, on a post.
+var arrow = s.extrude([<vector2 -0.4 -0.1>, <vector2 0.25 -0.1>, <vector2 0.25 -0.18>, <vector2 0.45 0>,
+    <vector2 0.25 0.18>, <vector2 0.25 0.1>, <vector2 -0.4 0.1>], 0.05, 0.015).move(<vector3 0.2 1.3 0.05>)
+var post = s.box(<vector3 0.09 1.5 0.09>, 0.015, <vector3 0 0.75 0>)
+var sign_mesh = arrow.add(post, 0.01).paint(ap.hex("#a8794c")).mesh(120, 0.6, 0.7)
+var planks = ap.surface("wood", ap.WHITE, null, null, 3)
+
+# Toadstools: a lathe cap with white spots on a stem, three sizes.
+var toadstool = s.lathe([<vector2 0 0.32>, <vector2 0.16 0.3>, <vector2 0.22 0.22>, <vector2 0.2 0.2>,
+    <vector2 0 0.21>]).paint(ap.hex("#c8382c")).pattern(ap.hex("#f4eee0"), "spots", 0.07, 0.55, 0.05).add(s.capsule(<vector3 0 0 0>, <vector3 0 0.24 0>, 0.05, 0.04).paint(ap.hex("#efe6d2")), 0.03)
+var toadstool_mesh = toadstool.mesh(70, 0.7)
+var glossy = ap.Material(ap.WHITE, 0, 0.35)
+
+# A well: a ring of stone (a hollow cylinder, roughened), a roof on two posts, a bucket.
+var ring = s.cylinder(0.75, 0.8, 0.04, <vector3 0 0.4 0>).cut(s.cylinder(0.58, 2, 0, <vector3 0 0.6 0>))
+var well_stone = ring.displace(0.03, 0.15, "lumps").paint(ap.hex("#a29a8c")).mesh(110, 0.8, 0.4)
+var frame = s.box(<vector3 0.1 1.6 0.1>, 0.02, <vector3 0.68 1.3 0>).mirror().add(s.box(<vector3 1.5 0.1 0.1>, 0.02, <vector3 0 2.05 0>))
+var roof = s.extrude([<vector2 -0.95 1.95>, <vector2 0.95 1.95>, <vector2 0 2.5>], 1.1, 0.02)
+var well_wood = frame.add(roof, 0.01).paint(ap.hex("#8a6040")).mesh(120, 0.6, 0.6)
+
+# --- The hero: the sculpted humanoid, walked by a Gait ---------------------------------------
+var hero = ap.humanoid(1.75, ap.hex("#e9b894"), ap.hex("#5a7f3c"), ap.hex("#4a4038"), ap.hex("#6a4630"),
+    ap.hex("#2e2420"))
+var moves = ap.humanoid_moves()
+var hero_gait = ap.Gait(hero, "hips")
+hero_gait.leg("thigh_l", "shin_l", "foot_l", 0)
+hero_gait.leg("thigh_r", "shin_r", "foot_r", 1)
+hero_gait.arm("upper_arm_l", "foot_r")
+hero_gait.arm("upper_arm_r", "foot_l")
+hero_gait.quickest = 0.42
+
+# --- The fox: a rig built here, one sculpted skin, four legs in diagonal pairs ----------------
+var fox = ap.Rig()
+fox.bone("hips", "", <vector3 0 0.42 -0.18>)
+fox.bone("chest", "hips", <vector3 0 0.02 0.36>)
+fox.bone("neck", "chest", <vector3 0 0.06 0.1>)
+fox.bone("head", "neck", <vector3 0 0.12 0.08>)
+fox.find("head").tip = <vector3 0 0 0.16>
+fox.bone("tail_1", "hips", <vector3 0 0.02 -0.08>)
+fox.bone("tail_2", "tail_1", <vector3 0 0.03 -0.15>)
+fox.bone("tail_3", "tail_2", <vector3 0 0.02 -0.14>)
+fox.find("tail_3").tip = <vector3 0 0 -0.13>
+for side in ["_l", "_r"] do
+    var x = 0.075 if side == "_l" else -0.075
+    fox.bone("front_upper" + side, "chest", vector3(x, -0.05, 0.03))
+    fox.bone("front_lower" + side, "front_upper" + side, <vector3 0 -0.18 0>)
+    fox.bone("front_foot" + side, "front_lower" + side, <vector3 0 -0.17 0>)
+    fox.find("front_foot" + side).tip = <vector3 0 -0.02 0.05>
+    fox.bone("back_upper" + side, "hips", vector3(x, -0.03, -0.02))
+    fox.bone("back_lower" + side, "back_upper" + side, <vector3 0 -0.19 0>)
+    fox.bone("back_foot" + side, "back_lower" + side, <vector3 0 -0.17 0>)
+    fox.find("back_foot" + side).tip = <vector3 0 -0.02 0.05>
+end
+var orange = ap.hex("#d2702e")
+var white = ap.hex("#f2e8da")
+var sock = ap.hex("#3a2a22")
+var rump = s.ellipsoid(<vector3 0.1 0.1 0.17>, <vector3 0 0.43 -0.14>).bone("hips")
+var ribs = s.ellipsoid(<vector3 0.105 0.115 0.15>, <vector3 0 0.45 0.12>).bone("chest")
+var trunk_f = rump.add(ribs, 0.09).paint(orange).fade(white, 0.4, 0.33)
+var neck = s.capsule(<vector3 0 0.47 0.22>, <vector3 0 0.6 0.33>, 0.07, 0.06).bone("neck").paint(orange)
+var skull = s.ellipsoid(<vector3 0.085 0.078 0.09>, <vector3 0 0.635 0.38>).bone("head").paint(orange)
+var cheeks = s.ellipsoid(<vector3 0.06 0.04 0.05>, <vector3 0.045 0.6 0.42>).mirror().bone("head").paint(white)
+var snout = s.capsule(<vector3 0 0.615 0.44>, <vector3 0 0.592 0.56>, 0.045, 0.017).bone("head").paint(orange).fade(white, 0.61, 0.585)
+var nose = s.sphere(0.017, <vector3 0 0.598 0.566>).bone("head").paint(ap.Color(30, 24, 24))
+var ear = s.cone(0.04, 0.004, 0.11, 0.008).turn(<vector3 -10 0 -18>).move(<vector3 0.05 0.73 0.36>).mirror().bone("head").paint(orange).fade(sock, 0.75, 0.79)
+var head = skull.add(cheeks, 0.03).add(snout, 0.035).add(ear, 0.015).add(nose, 0.004)
+var tail = s.tube([<vector3 0 0.45 -0.27>, <vector3 0 0.48 -0.41>], [0.035, 0.06]).bone("tail_1")
+tail = tail.add(s.tube([<vector3 0 0.48 -0.41>, <vector3 0 0.5 -0.55>], [0.06, 0.065]).bone("tail_2"), 0.04)
+tail = tail.add(s.tube([<vector3 0 0.5 -0.55>, <vector3 0 0.5 -0.68>], [0.065, 0.012]).bone("tail_3"), 0.04)
+tail = tail.paint(orange).fade(white, -0.6, -0.66, "z")
+var front = s.capsule(<vector3 0.075 0.4 0.15>, <vector3 0.075 0.22 0.15>, 0.042, 0.03).bone("front_upper_l")
+front = front.add(s.capsule(<vector3 0.075 0.22 0.15>, <vector3 0.075 0.05 0.15>, 0.028, 0.021).bone("front_lower_l"), 0.02)
+front = front.add(s.ellipsoid(<vector3 0.03 0.022 0.045>, <vector3 0.075 0.024 0.165>).bone("front_foot_l"), 0.02)
+var back = s.ellipsoid(<vector3 0.05 0.085 0.075>, <vector3 0.075 0.36 -0.2>).bone("back_upper_l")
+back = back.add(s.capsule(<vector3 0.075 0.3 -0.2>, <vector3 0.075 0.21 -0.2>, 0.04, 0.03).bone("back_upper_l"), 0.03)
+back = back.add(s.capsule(<vector3 0.075 0.21 -0.2>, <vector3 0.075 0.05 -0.2>, 0.028, 0.021).bone("back_lower_l"), 0.02)
+back = back.add(s.ellipsoid(<vector3 0.03 0.022 0.045>, <vector3 0.075 0.024 -0.185>).bone("back_foot_l"), 0.02)
+var legs = front.add(back).paint(orange).fade(sock, 0.2, 0.12).symmetric()
+var fox_body = trunk_f.add(neck, 0.06).add(head, 0.04).add(tail, 0.05).add(legs, 0.05)
+fox.skin(fox_body, ap.Material(ap.WHITE, 0, 0.75), 110)
+# eyes set onto the face, meshed on their own so they stay crisp
+var eye_at = (fox_body.hit(<vector3 0.04 0.655 1>, <vector3 0 0 -1>) otherwise <vector3 0.04 0.655 0.45>) - <vector3 0 0 0.004>
+fox.skin(s.ellipsoid(<vector3 0.014 0.016 0.008>, eye_at).turn(<vector3 0 15 0>).mirror().bone("head").paint(ap.Color(26, 20, 20)),
+    ap.Material(ap.WHITE, 0, 0.2), 40)
+fox.dangle(["tail_1", "tail_2", "tail_3"], 0.25, 0.1, 3)
+var fox_gait = ap.Gait(fox, "hips")
+for side in ["_l", "_r"] do
+    var g = 0 if side == "_l" else 1
+    fox_gait.leg("front_upper" + side, "front_lower" + side, "front_foot" + side, g)
+    fox_gait.leg("back_upper" + side, "back_lower" + side, "back_foot" + side, 1 - g)
+end
+fox_gait.slowest = 0.7
+fox_gait.quickest = 0.24
+fox_gait.lift = 0.06
+fox_gait.bob = 0.015
+
+# --- The scene ---------------------------------------------------------------------------------
+var hero_at = <vector3 0 0 3>
+var hero_heading = 180.0
+var hero_speed = ap.Spring(0, 2.5, 1)
+var fox_at = <vector3 1.2 0 4>
+var fox_heading = 180.0
+var fox_velocity = ap.Spring3(vector3(), 2, 1)
+var yaw = 200.0
+var pitch = 18.0
+var distance = 6.0
+var show_bones = false
+
+function scene()
+    ap.draw_material(ground, meadow, vector3())
+    ap.draw_material(rocks[0], stone, <vector3 -3.2 0.25 -1.5>, <vector3 0 30 0>)
+    ap.draw_material(rocks[1], stone, <vector3 3.8 0.2 -3>, <vector3 0 120 0>, <vector3 1.6 1.4 1.6>)
+    ap.draw_material(rocks[2], stone, <vector3 -1.5 0.15 4.5>, <vector3 0 200 0>, <vector3 0.6 0.6 0.6>)
+    ap.draw_material(trunk, bark, <vector3 2.5 0 -5>)
+    ap.draw_material(canopy, leaves, <vector3 2.5 0 -5>)
+    ap.draw_material(vase_mesh, clay, <vector3 -1.2 0 -0.4>)
+    ap.draw_material(sign_mesh, planks, <vector3 1.8 0 1.2>, <vector3 0 -30 0>)
+    for i in 0..<5 do
+        var a = double(i) * 1.3
+        ap.draw_material(toadstool_mesh, glossy, vector3(-3 + math.cos(a) * 0.7, 0, -2.6 + math.sin(a) * 0.5),
+            vector3(0, double(i) * 70, 0), vector3(1, 1, 1) * (0.6 + double(i % 3) * 0.3))
+    end
+    ap.draw_material(well_stone, stone, <vector3 -4.5 0 2>)
+    ap.draw_material(well_wood, planks, <vector3 -4.5 0 2>)
+    hero.draw()
+    fox.draw()
+    if show_bones do
+        ap.depth_write(false)
+        hero.draw_bones()
+        fox.draw_bones()
+        ap.depth_write(true)
+    end
+end
+
+function turntable()
+    hero.place(vector3(), 0)
+    fox.place(<vector3 0.9 0 0.2>, -30)
+    ap.turntable("beta-9-turntable.png", function()
+        ap.draw_material(ground, meadow, vector3())
+        hero.draw()
+        fox.draw()
+    end, <vector3 0.4 0.85 0>, 1.2)
+    print("saved beta-9-turntable.png")
+end
+
+while ap.frame() do
+    if ap.key_pressed(ap.KEY_ESCAPE) do
+        ap.quit()
+    end
+    if ap.key_pressed(ap.KEY_B) do
+        show_bones = not show_bones
+    end
+    var dt = ap.delta()
+    if ap.mouse_down(ap.MOUSE_RIGHT) do
+        yaw -= ap.mouse_delta().x * 0.3
+        pitch = math.clamp(pitch + ap.mouse_delta().y * 0.2, -5.0, 70.0)
+    end
+    if ap.key_down(ap.KEY_LEFT) do
+        yaw += 90 * dt
+    end
+    if ap.key_down(ap.KEY_RIGHT) do
+        yaw -= 90 * dt
+    end
+    if ap.key_down(ap.KEY_UP) do
+        pitch = math.min(pitch + 50 * dt, 70.0)
+    end
+    if ap.key_down(ap.KEY_DOWN) do
+        pitch = math.max(pitch - 50 * dt, -5.0)
+    end
+    distance = math.clamp(distance - ap.wheel().y * 0.4, 2.5, 14.0)
+
+    # The hero walks where WASD points, relative to the camera, turning smoothly.
+    var y = yaw * math.PI / 180
+    var forward = vector3(-math.sin(y), 0, -math.cos(y))
+    var right = vector3(math.cos(y), 0, -math.sin(y))
+    var steer = ap.steer()
+    var wish = right * steer.x - forward * steer.y
+    var running = ap.key_down(ap.KEY_LEFT_SHIFT)
+    if autopilot do
+        var a = ap.time() * 0.2
+        wish = vector3(math.cos(a) * 3.5, 0, math.sin(a) * 3 + 0.5) - hero_at
+        wish = vector3(wish.x, 0, wish.z).limited(1)
+        running = math.sin(ap.time() * 0.25) > 0.6
+        yaw = 210 + math.sin(ap.time() * 0.1) * 50
+    end
+    var amount = math.min(wish.length(), 1.0)
+    var speed = hero_speed.update(amount * (3.4 if running else 1.5), dt)
+    if amount > 0.1 do
+        var want = math.atan2(wish.x, wish.z) * 180 / math.PI
+        var gap = (want - hero_heading + 540) % 360 - 180
+        hero_heading += gap * math.min(1.0, dt * 6)
+    end
+    var h = hero_heading * math.PI / 180
+    var velocity = vector3(math.sin(h), 0, math.cos(h)) * speed
+    hero_at = hero_at + velocity * dt
+    hero.place(hero_at, hero_heading)
+    moves["idle"].sample(hero, ap.time())
+    hero_gait.update(velocity, dt)
+    hero.look_at(["neck", "head"], fox_at + <vector3 0 0.5 0>, 0.5)
+    hero.simulate(dt)
+
+    # The fox trots after the hero and keeps a little way off, looking up at them.
+    var beside = hero_at + vector3(math.cos(h + 2.2), 0, -math.sin(h + 2.2)) * 1.3
+    var to = beside - fox_at
+    var want_velocity = vector3(to.x, 0, to.z).limited(1) * math.clamp(to.length() * 1.6 - 0.25, 0.0, 4.5)
+    var fv = fox_velocity.update(want_velocity, dt)
+    fox_at = fox_at + fv * dt
+    if fv.length() > 0.15 do
+        var want = math.atan2(fv.x, fv.z) * 180 / math.PI
+        var gap = (want - fox_heading + 540) % 360 - 180
+        fox_heading += gap * math.min(1.0, dt * 5)
+    end
+    fox.place(fox_at, fox_heading)
+    fox.rest()
+    fox_gait.update(fv, dt)
+    fox.look_at(["neck", "head"], hero.position("head"), 0.6)
+    fox.simulate(dt)
+
+    if ap.key_pressed(ap.KEY_T) do
+        turntable()
+    end
+
+    var target = hero_at + <vector3 0 1.0 0>
+    var camera = ap.orbit(target, yaw, pitch, distance)
+    ap.clear(ap.SKY)
+    ap.scene_3d(camera, function()
+        scene()
+    end, 14)
+    ap.text("WASD walk (Shift runs)  arrows/right mouse: camera  T turntable  B bones", 16, 16, 18)
+end
+ap.close()

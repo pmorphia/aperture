@@ -202,6 +202,7 @@ typedef struct {
     float water[4]; /* 1 when water, then wave strength, size, and speed */
     float color[4], emissive[3];
     float metallic, roughness, normal_scale, occlusion_strength, alpha_cutoff;
+    float triplanar; /* textures wrap around by position, this many times a unit (0: off) */
     int maps[MAP_COUNT];
     bool owned[MAP_COUNT];
 } Material;
@@ -246,7 +247,7 @@ typedef struct {
     F(fog_range) F(pbr) F(metallic) F(roughness) F(emissive) F(normal_map) F(normal_scale)        \
     F(has_normal_map) F(metal_rough) F(emissive_map) F(occlusion_map) F(occlusion_strength)       \
     F(alpha_cutoff) F(shadow_map) F(shadows) F(shadow_strength) F(shadow_texel) F(time) F(hdr)  \
-    F(sway) F(water) F(shadow_soft) F(sun_strength) F(mark)
+    F(sway) F(water) F(shadow_soft) F(sun_strength) F(mark) F(triplanar)
 /* The sky's uniforms, shared by the 3D shader (light and reflections from the sky), the sky
    itself, and the effects that need its colors (haze). */
 #define AP_SKY_UNIFORMS(F)                                                                         \
@@ -570,6 +571,9 @@ static const char *vertex3_source =
     "out vec2 v_uv;\n"
     "out vec4 v_color;\n"
     "out vec4 v_shadow;\n"
+    "out vec3 v_object;\n"
+    "out vec3 v_object_normal;\n"
+    "out mat3 v_axes;\n"
     "mat4 joint(uint j) {\n"
     "    int x = int(j) * 4;\n"
     "    return mat4(texelFetch(u_joints, ivec2(x, 0), 0), texelFetch(u_joints, ivec2(x + 1, 0), 0),\n"
@@ -588,12 +592,14 @@ static const char *vertex3_source =
     "void main() {\n"
     "    vec4 position = vec4(a_position, 1.0);\n"
     "    vec3 normal = a_normal, tangent = a_tangent.xyz;\n"
+    "    mat3 bend = mat3(1.0);\n"
     "    if (u_skinned != 0) {\n"
     "        mat4 skin = a_weights.x * joint(a_joints.x) + a_weights.y * joint(a_joints.y) +\n"
     "                    a_weights.z * joint(a_joints.z) + a_weights.w * joint(a_joints.w);\n"
     "        position = skin * position;\n"
     "        normal = mat3(skin) * normal;\n"
     "        tangent = mat3(skin) * tangent;\n"
+    "        bend = mat3(skin);\n"
     "    }\n"
     "    mat4 model = u_model;\n"
     "    mat3 normal_matrix = u_normal;\n"
@@ -608,6 +614,9 @@ static const char *vertex3_source =
     "        world.xyz += wind(world.xyz, a_position.y);\n"
     "    v_world = world.xyz;\n"
     "    v_normal = normal_matrix * normal;\n"
+    "    v_object = a_position;\n"
+    "    v_object_normal = a_normal;\n"
+    "    v_axes = normal_matrix * bend;\n"
     "    v_tangent = vec4(mat3(model) * tangent, a_tangent.w);\n"
     "    v_uv = a_uv;\n"
     "    float n = length(v_normal);\n"
@@ -773,6 +782,10 @@ static const char *fragment3_head =
     "in vec2 v_uv;\n"
     "in vec4 v_color;\n"
     "in vec4 v_shadow;\n"
+    "in vec3 v_object;\n"
+    "in vec3 v_object_normal;\n"
+    "in mat3 v_axes;\n"
+    "uniform float u_triplanar;\n"
     "uniform sampler2D u_texture;\n"
     "uniform sampler2D u_normal_map;\n"
     "uniform sampler2D u_metal_rough;\n"
@@ -840,10 +853,35 @@ static const char *fragment3_body =
     "        lit += texture(u_shadow_map, vec3(p.xy + turn * POISSON[i] * spread, p.z - 0.0005));\n"
     "    return mix(1.0, lit / 16.0, u_shadow_strength);\n"
     "}\n"
+    "/* Triplanar mapping: a texture projected along the three axes of the mesh's own space and\n"
+    "   blended by which way the surface faces, for meshes without texture coordinates. */\n"
+    "vec3 triplanar_weights() {\n"
+    "    vec3 w = pow(abs(normalize(v_object_normal)), vec3(4.0));\n"
+    "    return w / max(w.x + w.y + w.z, 1e-5);\n"
+    "}\n"
+    "vec4 sample_map(sampler2D map) {\n"
+    "    if (u_triplanar <= 0.0) return texture(map, v_uv);\n"
+    "    vec3 p = v_object * u_triplanar, w = triplanar_weights();\n"
+    "    return texture(map, p.zy) * w.x + texture(map, p.xz) * w.y + texture(map, p.xy) * w.z;\n"
+    "}\n"
     "vec3 surface_normal() {\n"
     "    vec3 n = normalize(v_normal);\n"
     "    if (!gl_FrontFacing) n = -n;\n"
-    "    if (u_has_normal_map != 0 && dot(v_tangent.xyz, v_tangent.xyz) > 1e-10) {\n"
+    "    if (u_has_normal_map != 0 && u_triplanar > 0.0) {\n"
+    "        /* each projection's bumps turned onto its axis (whiteout blend), then into the world */\n"
+    "        vec3 on = normalize(v_object_normal), w = triplanar_weights(), p = v_object * u_triplanar;\n"
+    "        vec3 tx = texture(u_normal_map, p.zy).xyz * 2.0 - 1.0;\n"
+    "        vec3 ty = texture(u_normal_map, p.xz).xyz * 2.0 - 1.0;\n"
+    "        vec3 tz = texture(u_normal_map, p.xy).xyz * 2.0 - 1.0;\n"
+    "        tx.xy *= u_normal_scale; ty.xy *= u_normal_scale; tz.xy *= u_normal_scale;\n"
+    "        tx.x *= sign(on.x); ty.x *= sign(on.y); tz.x *= -sign(on.z);\n"
+    "        tx = vec3(tx.xy + on.zy, abs(tx.z) * on.x);\n"
+    "        ty = vec3(ty.xy + on.xz, abs(ty.z) * on.y);\n"
+    "        tz = vec3(tz.xy + on.xy, abs(tz.z) * on.z);\n"
+    "        vec3 bent = normalize(tx.zyx * w.x + ty.xzy * w.y + tz.xyz * w.z);\n"
+    "        n = normalize(v_axes * bent);\n"
+    "        if (!gl_FrontFacing) n = -n;\n"
+    "    } else if (u_has_normal_map != 0 && dot(v_tangent.xyz, v_tangent.xyz) > 1e-10) {\n"
     "        vec3 t = normalize(v_tangent.xyz - n * dot(n, v_tangent.xyz));\n"
     "        vec3 b = cross(n, t) * (v_tangent.w < 0.0 ? -1.0 : 1.0);\n"
     "        vec3 m = texture(u_normal_map, v_uv).xyz * 2.0 - 1.0;\n"
@@ -894,7 +932,7 @@ static const char *fragment3_body =
     "    return vec2(-1.04, 1.04) * a + r.zw;\n"
     "}\n"
     "void main() {\n"
-    "    vec4 base = texture(u_texture, v_uv) * v_color * u_tint;\n"
+    "    vec4 base = sample_map(u_texture) * v_color * u_tint;\n"
     "    if (base.a < max(u_alpha_cutoff, 0.004)) discard;\n"
     "    vec3 color = base.rgb;\n"
     "    float alpha = base.a;\n"
@@ -903,14 +941,14 @@ static const char *fragment3_body =
     "        vec3 albedo = linear(base.rgb);\n"
     "        color = albedo;\n"
     "        if (u_lit != 0) {\n"
-    "            vec4 mr = texture(u_metal_rough, v_uv);\n"
+    "            vec4 mr = sample_map(u_metal_rough);\n"
     "            float rough = clamp(u_roughness * mr.g, 0.04, 1.0);\n"
     "            float metal = clamp(u_metallic * mr.b, 0.0, 1.0);\n"
     "            vec3 n = surface_normal();\n"
     "            if (water) n = water_normal(n);\n"
     "            vec3 v = normalize(u_eye - v_world);\n"
     "            float nv = max(dot(n, v), 1e-4);\n"
-    "            float occlusion = mix(1.0, texture(u_occlusion_map, v_uv).r, u_occlusion_strength);\n"
+    "            float occlusion = mix(1.0, sample_map(u_occlusion_map).r, u_occlusion_strength);\n"
     "            vec3 f0 = water ? vec3(0.02) : mix(vec3(0.04), albedo, metal);\n"
     "            if (u_sky != 0) {\n"
     "                /* the sky lights the surface from all around, and shows in it */\n"
@@ -939,7 +977,7 @@ static const char *fragment3_body =
     "            if (water)\n"
     "                alpha = mix(base.a, 1.0, 0.02 + 0.98 * pow(1.0 - nv, 5.0));\n"
     "        }\n"
-    "        color += u_emissive * linear(texture(u_emissive_map, v_uv).rgb);\n"
+    "        color += u_emissive * linear(sample_map(u_emissive_map).rgb);\n"
     "        if (u_hdr == 0) color = pow(max(color, 0.0), vec3(1.0 / 2.2));\n"
     "    } else if (u_lit != 0) {\n"
     "        vec3 n = surface_normal();\n"
@@ -986,7 +1024,7 @@ static const char *fragment3_body =
     "    if (water) info_n = water_normal(info_n);\n"
     "    float info_rough = 1.0, info_metal = 0.0;\n"
     "    if (u_pbr != 0) {\n"
-    "        vec4 mr = texture(u_metal_rough, v_uv);\n"
+    "        vec4 mr = sample_map(u_metal_rough);\n"
     "        info_rough = clamp(u_roughness * mr.g, 0.04, 1.0);\n"
     "        info_metal = clamp(u_metallic * mr.b, 0.0, 1.0);\n"
     "    }\n"
@@ -3032,6 +3070,7 @@ static void upload3(const Draw3 *d) {
     glUniform1f_(u[U_mark], A.mark);
     glDisablei_(GL_BLEND, 1); /* the surface info is replaced, never blended */
     glUniform4fv_(u[U_water], 1, m ? m->water : dry);
+    glUniform1f_(u[U_triplanar], m ? m->triplanar : 0.0f);
     glUniform1f_(u[U_shadow_soft], A.shadow_soft);
     glUniform1f_(u[U_sun_strength], A.sun_strength);
     sky_upload(p->sky);
@@ -5232,6 +5271,194 @@ long ap_mesh_load(const char *path) {
     if (!had_normals)
         ap_mesh_smooth();
     return ap_mesh_end();
+}
+
+/* --- Sculpting ----------------------------------------------------------------------------- */
+#include "sculpt.h"
+
+/* Meshes a shape program (see sculpt.h): `detail` cells along its longest side, creases
+   darkened by `occlusion`, sharp edges worn toward a color by `wear`. With `skin`, every
+   vertex is weighted to up to four bones: by the bone each solid was tagged with, or (for a
+   shape without tags) by the nearest of `segment_count` bone segments of seven numbers each
+   (bone, start, end), blending over `blend` units. */
+long ap_sculpt_mesh(const double *program, long length, long detail, double occlusion,
+                    double wear, long wr, long wg, long wb, bool skin, double blend,
+                    const double *segments, long segment_count) {
+    if (!ready())
+        return 0;
+    Sculpt s;
+    if (!sc_load(&s, program, length)) {
+        sc_free(&s);
+        fail("a shape could not be read (its program is damaged)");
+        return 0;
+    }
+    ScOptions o = {(int)detail, (float)occlusion, (float)wear,
+                   {channel(wr) / 255.0f, channel(wg) / 255.0f, channel(wb) / 255.0f},
+                   (float)blend, segments, (int)segment_count, skin};
+    long id = sc_mesh(&s, &o);
+    sc_free(&s);
+    return id;
+}
+/* The distance from a point to a shape (negative inside); its color at the nearest surface
+   goes to results 0 to 2 (0 to 255). */
+double ap_sculpt_distance(const double *program, long length, double x, double y, double z) {
+    Sculpt s;
+    if (!sc_load(&s, program, length)) {
+        sc_free(&s);
+        return 1e9;
+    }
+    float p[3] = {(float)x, (float)y, (float)z}, color[3];
+    float d = sc_eval(&s, 0, p, color, NULL);
+    for (int c = 0; c < 3; c++)
+        A.result[c] = sc_clampf(color[c], 0, 1) * 255;
+    sc_free(&s);
+    return d;
+}
+/* A box around a shape: low corner in results 0 to 2, high corner in 3 to 5. */
+bool ap_sculpt_bounds(const double *program, long length) {
+    Sculpt s;
+    bool ok = sc_load(&s, program, length);
+    if (ok) {
+        float lo[3], hi[3];
+        sc_bounds(&s, 0, lo, hi);
+        ok = lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2];
+        for (int c = 0; c < 3; c++)
+            A.result[c] = lo[c], A.result[3 + c] = hi[c];
+    }
+    sc_free(&s);
+    return ok;
+}
+double ap_noise(double x, double y, double z, long seed) {
+    return sc_noise3((float)x, (float)y, (float)z, (unsigned)seed);
+}
+double ap_fbm(double x, double y, double z, long octaves, long seed) {
+    return sc_fbm3((float)x, (float)y, (float)z, (int)(octaves < 1 ? 1 : octaves > 12 ? 12 : octaves),
+                   (unsigned)seed);
+}
+/* Cellular noise: the distance to the nearest scattered point; the second nearest goes to
+   result 0 and a random number for the nearest point's cell to result 1. */
+double ap_cells(double x, double y, double z, long seed) {
+    float f1, f2, id;
+    sc_cells3p((float)x, (float)y, (float)z, (unsigned)seed, 0, 1.0f, &f1, &f2, &id);
+    A.result[0] = f2;
+    A.result[1] = id;
+    return f1;
+}
+/* A texture that repeats and keeps smaller copies of itself (mipmaps), so it stays calm when
+   seen far away or at a glancing angle. */
+static int repeating_texture(const unsigned char *rgba, int size) {
+    int id = texture_create(rgba, size, size, true);
+    if (!id)
+        return 0;
+    glBindTexture_(GL_TEXTURE_2D, A.textures[id].id);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, 0x2703 /* LINEAR_MIPMAP_LINEAR */);
+    glGenerateMipmap_(GL_TEXTURE_2D);
+    A.batch_texture = 0;
+    return id;
+}
+/* Paints a procedural surface (SF_ kinds in sculpt.h) into three tileable textures, `size`
+   pixels square: the color (base, second, and accent colors mixed by the pattern), a normal
+   map from its height (`bump` strong), and a metallic-roughness map. Returns the color
+   texture; the normal map's id goes to result 0 and the other's to result 1. */
+long ap_surface_make(long kind, long size, long period, long seed, long r1, long g1, long b1,
+                     long r2, long g2, long b2, long r3, long g3, long b3, double roughness,
+                     double metallic, double bump) {
+    if (!ready())
+        return 0;
+    if (kind < 0 || kind >= SF_COUNT) {
+        fail("no surface of kind %ld", kind);
+        return 0;
+    }
+    int n = (int)(size < 16 ? 16 : size > 2048 ? 2048 : size);
+    int per = (int)(period < 1 ? 1 : period > 64 ? 64 : period);
+    float colors[3][3] = {{channel(r1), channel(g1), channel(b1)}, {channel(r2), channel(g2), channel(b2)},
+                          {channel(r3), channel(g3), channel(b3)}};
+    size_t count = (size_t)n * n;
+    float *height = malloc(count * sizeof(float));
+    unsigned char *base = malloc(count * 4), *normal = malloc(count * 4), *surface = malloc(count * 4);
+    if (!height || !base || !normal || !surface) {
+        free(height), free(base), free(normal), free(surface);
+        fail("out of memory painting a surface");
+        return 0;
+    }
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++) {
+            SfPoint p = sf_point((int)kind, ((float)x + 0.5f) / n, ((float)y + 0.5f) / n, per,
+                                 (unsigned)seed, (float)roughness, (float)metallic);
+            size_t i = (size_t)y * n + x;
+            height[i] = p.height;
+            float t = sc_clampf(p.t, 0, 1), a = sc_clampf(p.accent, 0, 1);
+            float shade = 0.82f + 0.18f * sc_clampf(p.height, 0, 1); /* low places a little darker */
+            for (int c = 0; c < 3; c++) {
+                float v = colors[0][c] + (colors[1][c] - colors[0][c]) * t;
+                v += (colors[2][c] - v) * a;
+                base[i * 4 + c] = (unsigned char)sc_clampf(v * shade + 0.5f, 0, 255);
+            }
+            base[i * 4 + 3] = 255;
+            surface[i * 4] = 255;
+            surface[i * 4 + 1] = (unsigned char)(sc_clampf(p.rough, 0.02f, 1) * 255 + 0.5f);
+            surface[i * 4 + 2] = (unsigned char)(sc_clampf(p.metal, 0, 1) * 255 + 0.5f);
+            surface[i * 4 + 3] = 255;
+        }
+    /* normals from the slope of the height, wrapping around so the tile repeats seamlessly;
+       `bump` is how many texels high a full step of height stands */
+    float strength = (float)bump * (float)n / 64.0f;
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++) {
+            float l = height[(size_t)y * n + (x + n - 1) % n], r = height[(size_t)y * n + (x + 1) % n];
+            float u = height[(size_t)((y + n - 1) % n) * n + x], d = height[(size_t)((y + 1) % n) * n + x];
+            float nx = (l - r) * strength, ny = (u - d) * strength, nz = 1;
+            float len = sqrtf(nx * nx + ny * ny + nz * nz);
+            size_t i = ((size_t)y * n + x) * 4;
+            normal[i] = (unsigned char)((nx / len * 0.5f + 0.5f) * 255 + 0.5f);
+            normal[i + 1] = (unsigned char)((ny / len * 0.5f + 0.5f) * 255 + 0.5f);
+            normal[i + 2] = (unsigned char)((nz / len * 0.5f + 0.5f) * 255 + 0.5f);
+            normal[i + 3] = 255;
+        }
+    flush();
+    int color_id = repeating_texture(base, n), normal_id = repeating_texture(normal, n),
+        surface_id = repeating_texture(surface, n);
+    free(height), free(base), free(normal), free(surface);
+    A.result[0] = (float)normal_id;
+    A.result[1] = (float)surface_id;
+    return color_id;
+}
+/* Whether a material's textures wrap around meshes by position instead of their texture
+   coordinates (triplanar mapping): `scale` repeats per unit, 0 turns it off. Sculpted meshes
+   have no texture coordinates of their own, so their materials use this. */
+void ap_material_triplanar(long id, double scale) {
+    Material *m = material_of(id);
+    if (m)
+        m->triplanar = (float)scale;
+}
+/* Draws a skinned mesh placed by a matrix, its vertices moved by `count` joint matrices (each
+   bone's place now times the inverse of its place when the mesh was bound). */
+void ap_mesh_draw_skinned(long id, long material, ApMatrix placement, const ApMatrix *joints,
+                          long count, long r, long g, long b, long a) {
+    if (!in3d())
+        return;
+    Mesh *mesh = mesh_of(id);
+    if (!mesh) {
+        fail("drawing a mesh that does not exist (or was freed)");
+        return;
+    }
+    flush3();
+    AP_COLOR(color);
+    float local[16], model[16];
+    matrix_floats(local, &placement);
+    m4_multiply(model, A.model[A.model_depth], local);
+    static float floats[AP_MAX_JOINTS * 16];
+    int n = (int)(count < 0 ? 0 : count > AP_MAX_JOINTS ? AP_MAX_JOINTS : count);
+    for (int j = 0; j < n; j++)
+        matrix_floats(floats + j * 16, &joints[j]);
+    if (n > 0) {
+        glBindTexture_(GL_TEXTURE_2D, A.joint_texture);
+        glTexSubImage2D_(GL_TEXTURE_2D, 0, 0, 0, n * 4, 1, GL_RGBA, GL_FLOAT, floats);
+    }
+    Draw3 d = {model, white(), color, true, false, mesh->skinned && n > 0, material_of(material)};
+    draw_mesh(mesh, &d, 0);
 }
 
 /* --- Models -------------------------------------------------------------------------------- */

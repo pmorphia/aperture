@@ -5,8 +5,9 @@ sprites, text, cameras, meshes and glTF models with skeletal animation, physical
 materials, shadows, instancing, render targets, shaders, a sky with a day and night and
 post-processing (sun rays, volumetric light, bloom, ambient occlusion, depth of field) and
 passes for writing your own (the separate Vernier package is built on them),
-animation in code (rigs, clips, blend spaces, layers, IK, hair and cloth physics, and a
-built-in animation editor), collision worlds with walking
+animation in code (rigs, clips, blend spaces, layers, IK, hair and cloth physics, procedural
+walking, and a built-in animation editor), models sculpted in code (smoothly blended shapes,
+skinned bodies, and procedural materials), collision worlds with walking
 bodies and pathfinding, sound placed in space and streamed music, and what
 fighting games and other frame-exact games need: fixed-step ticks, input history with motion
 inputs, frame data, hitstop, camera shake, and debug drawing. Drawn with OpenGL through SDL3.
@@ -472,8 +473,9 @@ Buffers keep their contents between frames, so a pass can read last frame's resu
 ## Animation
 
 Characters can be built, animated, and given secondary motion entirely in code, with no
-modelling program. A `Rig` is a skeleton of bones with parts (meshes or models) drawn on
-them. `humanoid()` builds a ready-made person, and `humanoid_moves()` gives it idle, walk,
+modelling program. A `Rig` is a skeleton of bones with parts (meshes or models) and skins
+(sculpted bodies, see [Sculpting](#sculpting)) drawn on them. `humanoid()` builds a
+ready-made person, and `humanoid_moves()` gives it idle, walk,
 run, jump, fall, land, wave, attack, and dance clips. `Rig.from_model(model)` makes a rig
 from a glTF model's nodes instead, so the same tools pose imported characters
 (`rig.drive(model)` before `draw_model`).
@@ -512,6 +514,7 @@ end
 | | |
 |---|---|
 | `Rig()`, `bone(name, parent, offset, rotation)`, `part(bone, mesh, material, offset, rotation, size)`, `attach(bone, model, ...)`, `remove_parts`, `collider(bone, radius, start, finish)` | build a skeleton and dress it; colliders keep cloth and hair off the body |
+| `skin(shape, material, detail, blend)`, `skins`, `rest_matrices()` | one sculpted body that bends with the bones (see [Sculpting](#sculpting)) |
 | `capsule(radius, height)`, `limb(length, top, bottom)` | rounded meshes for bodies and tapered limbs |
 | `place(position, heading, size)`, `draw()`, `draw_bones()`, `matrix(bone)`, `position(bone, local)`, `direction(bone, axis)` | where it stands, and where its bones are in the world (to attach swords and effects) |
 | `turn(bone, degrees, weight)`, `shift(bone, offset)` | adjust the pose by hand |
@@ -522,6 +525,8 @@ end
 | `Cloth(columns, rows, width, height)` | a cloth on its own (flags, banners, curtains): `place`, `pin`, `pin_top`, `pin_column`, `wind`, `turbulence`, `stretch`, `bend`, `drag`, `sphere`/`capsule`/`floor` colliders, `drape_over(world)`, `update`, `draw(material)` |
 | `Clip(name, length, loop)`, `key(bone, time, degrees, ease)`, `move`, `grow`, `pose(time, turns, moves)`, `event(time, name)` | keyframed clips on smooth curves, with easing per key (`EASE_SMOOTH`, `LINEAR`, `STEP`, `IN`, `OUT`, `IN_OUT`, `BACK`, `ELASTIC`, `BOUNCE`) |
 | `mirrored()`, `copy()`, `Clip.from_model(model, animation, rig)` | the left and right swapped; a model's own animation as a clip |
+| `overlap(chain, delay)` | follow-through: each bone of a chain moves a little after the one before |
+| `Gait(rig, body)`: `leg`, `arm`, `update(velocity)`, `stepped()` | procedural walking for any number of legs (see [Walking](#walking)) |
 | `save_clips(path, clips)`, `load_clips(path)` | clips as TOML; loaded files reload in place while the game runs when they change |
 | `Animator(rig)`: `add`, `blend_space(name, parameter, clips, at)`, `set`, `play(name, fade)`, `state`, `progress`, `finished` | a state machine with crossfades; blend spaces keep their clips in step |
 | `layer(name, bone, additive)`, `play_layer`, `stop_layer`, `on(event, callback)`, `events()`, `smoothing`, `speed` | layers for part of the body; events such as footsteps |
@@ -530,6 +535,185 @@ end
 `examples/beta-6-animator.fw` is an animation editor built on these: pick a bone and drag to
 turn it, key poses on a timeline, change easing, see the keys around as ghosts, mirror clips,
 undo, and save to a TOML file a game loads with `load_clips` (and reloads as you save).
+
+## Sculpting
+
+Models can be made in code, as well as loaded. A `Shape` is a solid described by its
+distance from any point (a signed distance field), so shapes join with smooth seams instead of
+intersecting like stacked primitives, carve into each other, bend, twist, roughen with noise,
+and carry their own colors. `mesh()` turns one into a smooth mesh with its creases shaded,
+and `Rig.skin()` turns one into a body that bends with a rig's bones. Start from
+`ap.sculpt` (`var s = ap.sculpt`); every method returns a new shape.
+
+```flywheel
+var s = ap.sculpt
+var orange = ap.hex("#d2702e")
+var body = s.ellipsoid(<vector3 0.11 0.11 0.28>, <vector3 0 0.44 0>)
+var head = s.ellipsoid(<vector3 0.085 0.08 0.09>, <vector3 0 0.63 0.36>)
+var snout = s.capsule(<vector3 0 0.61 0.42>, <vector3 0 0.59 0.55>, 0.045, 0.017)
+var ear = s.cone(0.04, 0.004, 0.11, 0.008).turn(<vector3 -10 0 -18>).move(<vector3 0.05 0.73 0.34>)
+var leg = s.capsule(<vector3 0.075 0.4 0.15>, <vector3 0.075 0.03 0.15>, 0.04, 0.022)
+var torso = body.paint(orange).fade(ap.hex("#f2e8da"), 0.4, 0.33)       # a pale belly
+var face = head.add(snout, 0.035).add(ear.mirror(), 0.015).paint(orange)
+var fox = torso.add(face, 0.1).add(leg.symmetric().paint(orange), 0.05)  # soft seams
+var mesh = fox.mesh()                                   # 96 cells across, creases darkened
+ap.draw_material(mesh, ap.Material(ap.WHITE, 0, 0.7), position)
+```
+
+| | |
+|---|---|
+| `sphere(radius, center)`, `box(size, round, center)`, `ellipsoid(radii, center)`, `torus(radius, tube, center)`, `cylinder(radius, height, round, center)`, `cone(bottom, top, height, round, center)` | solids, with rounded edges where they have edges |
+| `capsule(from, to, radius, end_radius)` | a rod with round ends, tapered when the radii differ: limbs, fingers, necks, horns, branches |
+| `tube(points, radii, smooth)` | a tube along a curve through points: tails, tentacles, trunks, cables |
+| `lathe(outline, wall)` | an outline of (radius, height) spun around y: a solid (bottles, chess pieces, mushrooms), or a skin `wall` thick (vases, bowls, bells) |
+| `extrude(outline, depth, round)` | an outline in x and y pushed along z, rounded: blades, signs, gears, roofs |
+| `join(shapes, smooth)`, `empty()` | many shapes at once, and nothing (to build on in a loop) |
+| `add(other, smooth)`, `cut(other, smooth)`, `overlap(other, smooth)` | join, carve, intersect; `smooth` is how far the seam blends, in units |
+| `move(by)`, `turn(degrees)`, `scale(factor)` | place it (turns and scales are about the shape's origin) |
+| `mirror(x, y, z)`, `symmetric(smooth)` | fold onto both sides; `symmetric` reflects a copy across x and swaps the copy's bones from `_l` to `_r` |
+| `twist(degrees)`, `bend(degrees)`, `grow(by)`, `hollow(thickness)` | degrees a unit; grow outward (rounding everything); a skin |
+| `displace(amount, size, kind, seed)` | noise in the surface: `"smooth"` (rocks, dough, terrain), `"ridged"` (bark, wrinkles), `"lumps"` (cobbles, warts, foliage), `"grain"` |
+| `paint(color)`, `pattern(color, kind, size, amount, softness, axis)`, `fade(color, from, to, axis)` | colors: patterns are `"blotches"`, `"spots"`, `"stripes"`, `"speckles"`; a fade runs along an axis (bellies, socks, moss, tips) |
+| `bone(name)` | which bone of a rig a part follows (see below) |
+| `mesh(detail, occlusion, wear, wear_color)` | the mesh: `detail` cells across its longest side, creases darkened by `occlusion`, sharp edges worn toward a color by `wear` |
+| `distance(point)`, `color_at(point)`, `hit(origin, direction)`, `low()`, `high()` | questions about it: collisions, and placing eyes, buttons, and rivets right on the surface |
+
+Meshes have their painted colors in their vertices (a material's color multiplies them, so use
+white to show them as painted). A feature narrower than two cells disappears and colors blur
+over a cell or two, so mesh small, sharp things (eyes, buttons, trim) as a separate shape:
+their own `detail` is then relative to their own size. Meshing takes a fraction of a second at
+the default detail; make meshes once, before the game loop.
+
+`noise(point, seed)`, `fbm(point, octaves, seed)`, and `cells(point, seed)` are the same
+noise for your own use (terrain heights, scattering things, wobble).
+
+### Surfaces
+
+`surface(kind, color, second, accent, tiles, bump, roughness, seed, size)` paints a
+procedural material in code: tileable color, relief (a normal map), and roughness. Its kinds
+are `"stone"`, `"wood"`, `"metal"`, `"rust"`, `"fabric"`, `"leather"`, `"skin"`, `"scales"`,
+`"bark"`, `"brick"`, `"tiles"`, `"ground"`, `"plaster"`, `"marble"`, `"sand"`, `"plastic"`,
+and `"fur"`, each with colors of its own unless given. A surface wraps around whatever it draws
+by position (triplanar mapping, which `Material.triplanar(tiles)` turns on for any material),
+so sculpted meshes, which have no texture coordinates, need nothing more; `tiles` is how many
+times the pattern repeats in a unit.
+
+```flywheel
+var rock = s.sphere(0.6).displace(0.15, 0.5).displace(0.03, 0.12, "ridged")
+var boulder = rock.paint(ap.hex("#9a968c")).mesh(80, 0.7, 0.5)    # worn edges
+var stone = ap.surface("stone", ap.WHITE)        # white: the painted color shows through
+ap.draw_material(boulder, stone, position)
+ap.draw_material(ap.plane(40, 40), ap.surface("ground"), vector3())
+```
+
+### Skinned characters
+
+`rig.skin(shape, material, detail, blend)` dresses a rig in one sculpted body that bends at
+every joint like a character from a modelling program, with no seams or gaps. Sculpt the body
+around the rig's rest pose and tag each part with its bone; parts blend into their
+neighbors' bones over `blend` units. Keep limbs clear of the body at rest (a cell or more
+apart), or they are meshed as one and pull at each other when they move. A rig can have
+several skins (the body, and the hair or eyes in finer detail) alongside its parts, and bones
+added afterwards (a ponytail) still draw.
+
+```flywheel
+var rig = ap.Rig()
+rig.bone("body", "", <vector3 0 0.5 0>)
+rig.bone("tail", "body", <vector3 0 0 -0.3>)
+rig.find("tail").tip = <vector3 0 0.1 -0.3>
+var body = s.ellipsoid(<vector3 0.2 0.18 0.3>, <vector3 0 0.5 0>).bone("body")
+var tail = s.tube([<vector3 0 0.5 -0.25>, <vector3 0 0.55 -0.5>, <vector3 0 0.65 -0.75>], [0.06, 0.05, 0.02]).bone("tail")
+rig.skin(body.add(tail, 0.06).paint(ap.hex("#7a9a5a")), ap.Material(ap.WHITE, 0, 0.6))
+rig.dangle(["tail"], 0.3)
+```
+
+`humanoid()` is sculpted this way now: a body, face, and hair skinned to its bones, so the
+ready-made person bends at the shoulders, elbows, hips, and knees in one piece. Pass
+`sculpted` false for the earlier figure built from parts.
+
+### Walking
+
+A `Gait` walks any rig with two-bone legs, procedurally: each foot stays planted where it
+landed while the body moves on, then swings ahead in an arc to land half a step in front, the
+groups of legs taking turns on one rhythm that quickens with speed (left and right; diagonal
+pairs for four legs; triangles for six). The body bobs with each step, sinks as the legs
+spread, and leans into speeding up and slowing down; arms swing with the opposite legs.
+Standing still, the feet step back under the body, and turning on the spot they shuffle
+round. Nothing slides, at any speed, and with `ground` set to a collision `World` the feet
+find stairs and slopes.
+
+```flywheel
+var gait = ap.Gait(hero, "hips")
+gait.leg("thigh_l", "shin_l", "foot_l", 0)
+gait.leg("thigh_r", "shin_r", "foot_r", 1)
+gait.arm("upper_arm_l", "foot_r")
+gait.arm("upper_arm_r", "foot_l")
+gait.ground = level
+
+while ap.frame() do
+    ...
+    hero.place(position, heading)
+    idle.sample(hero, ap.time())       # breathing and the upper body; the gait does the legs
+    gait.update(velocity)
+    for foot in gait.stepped() do
+        ap.play_at(footstep, hero.position(foot))
+    end
+    hero.simulate()
+    ap.scene_3d(camera, function() hero.draw() end, 20)
+end
+```
+
+| `Gait` | |
+|---|---|
+| `Gait(rig, body)`, `leg(upper, lower, foot, group)`, `arm(bone, with_foot, degrees)` | the legs (groups step in turn) and arms |
+| `update(velocity, dt)`, `stepped()`, `stepping()`, `reset()` | each frame after posing; the feet that landed; after a teleport |
+| `stride`, `slowest`, `quickest`, `lift`, `bob`, `lean`, `speed_lean`, `ground` | the longest step, the slowest and quickest cycle (seconds), the feet's lift, the body's bob and lean, the ground |
+
+For keyframed clips, `clip.overlap(["spine", "chest", "neck", "head"], 0.04)` delays each
+bone of a chain after the one before, so motion ripples outward (follow-through) instead of
+every joint moving at once.
+
+### Looking at what you made
+
+`turntable(path, scene, center, radius, views, size)` saves pictures of something from the
+front, at three-quarters, from each side, the back, and above, in one image, using the lights
+and sky in effect. Write a model, look at the picture, fix what looks wrong, and look again;
+it runs unattended too (`SDL_VIDEODRIVER=offscreen`). For motion, draw a few frames of a
+moving rig into a `Canvas` side by side and save it with `screenshot` (a filmstrip).
+
+```flywheel
+ap.turntable("fox.png", function()
+    fox.draw()
+end, <vector3 0 0.4 0>, 0.6)
+```
+
+### Modelling in code: a guide
+
+Whoever writes the model (you, or an AI agent writing it for you), these habits are what
+separate a model that looks made from one that looks like stacked primitives:
+
+- **Silhouette first.** Block the big masses with ellipsoids and tapered capsules, and check
+  the outline from the front and side in a turntable before adding any detail. Most of what
+  makes a creature read is its proportions: head size, leg length, where the mass sits.
+- **No hard seams.** Join parts with `add(other, smooth)`: a few hundredths of the parts' size
+  for a crease-free seam, a third of their size to melt them together. Round box edges
+  (`round`), and let nothing meet at a sharp right angle unless it is meant to be machined.
+- **Taper.** Real limbs, horns, tails, and branches thin toward their ends: give `capsule` and
+  `tube` two radii.
+- **Three levels of detail.** Big forms, then medium ones (a muzzle, cheeks, a calf, a
+  shoulder), then small ones (eyes, nostrils, brows, buttons, rivets) placed with `hit()`.
+  Stop when the next level would not show at the distance the game shows it.
+- **Break the perfection.** A little `displace` on rocks, bark, and foliage; patterns and
+  `fade`s on creatures (pale bellies, dark socks, tail tips); `wear` on props; slightly
+  different sizes and turns for repeated things.
+- **Paint in shapes, texture in surfaces.** Paint gives the large color areas; a `surface()`
+  over a white material gives the fine grain, so a few procedural materials cover many models.
+- **Mesh small, sharp features apart.** Eyes and trim as their own skin or mesh stay crisp.
+- **Animate with the tools, not by hand.** A `Gait` for walking, `dangle` for tails, ears,
+  and hair, `look_at` for heads, springs for leaning and bobbing, `overlap` on clips, and
+  `humanoid_moves()` as a start: hand-keyed angles are what make motion look stiff.
+- **Look, then fix.** Render a turntable (and a filmstrip for motion) after every change of
+  substance, and compare it with what the model is meant to be.
 
 ## Collision
 
@@ -748,6 +932,7 @@ flywheel examples/crypt.fw        # walking a 3D room with stairs and slopes; a 
 flywheel examples/beta-6-shaders.fw     # a block world with sky, sun rays, light shafts, water, swaying trees
 flywheel examples/beta-6-animation.fw   # a character made in code: blended moves, IK, a flowing cape, hair
 flywheel examples/beta-6-animator.fw    # an animation editor: pose, key, ease, mirror, and save clips
+flywheel examples/beta-9-sculpting.fw   # a meadow sculpted in code: a walking person and fox, props, surfaces
 ```
 
 The Vernier package (`pulley add polymorphia.vernier`) has its own examples of what passes can do:
@@ -787,6 +972,7 @@ a second of a 440 Hz tone.
 - A file in your project named like a module Aperture imports (`math.fw`, `gc.fw`, `fs.fw`,
   `json.fw`, `toml.fw`, `hot.fw`) takes its place, as for any Flywheel import; rename the file.
 - `native/backend.c` is the renderer; `native/model.h` reads glTF and OBJ models;
+  `native/sculpt.h` evaluates and meshes shapes, makes noise, and paints surfaces;
   `native/stb_image.h` (v2.32, public domain) decodes images; `native/stb_vorbis.h`
   (stb_vorbis v1.24, public domain) decodes Ogg Vorbis; `native/font5x7.h` is generated
   by `tools/font.py`.

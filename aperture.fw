@@ -1721,6 +1721,50 @@ end
 function screenshot(string path)
     nat.ap_screenshot(path)
 end
+# Saves pictures of something from all around in one image: `scene` draws it (in 3D, around
+# `center`, within `radius` of it) and is shown from the front, at three-quarters, from the
+# side, the back, the other side, and above, each `size` pixels square. For seeing what a
+# sculpted model, a material, or a pose really looks like, from every angle, without playing
+# the game: write it, look at the picture, fix what looks wrong, and look again. Call it with
+# the window open, between frames or before the first one; the lights, sky, and shadows in
+# effect are used.
+#
+#     ap.turntable("fox.png", function()
+#         fox_rig.draw()
+#     end, <vector3 0 0.4 0>, 0.6)
+function turntable(string path, function() scene, vector3 center = <vector3 0 0.5 0>,
+        double radius = 1, int views = 6, int size = 360, Color background = Color(52, 56, 66),
+        double pitch = 12)
+    double[][] angles = [[0, pitch], [35, pitch], [90, pitch], [180, pitch], [270, pitch], [35, 55]]
+    var count = math.max(views, 1)
+    while angles.length < count do
+        angles.push([double(angles.length) * 360 / double(count), pitch])
+    end
+    var columns = math.min(count, 3)
+    var rows = (count + columns - 1) // columns
+    var sheet = Canvas(size * columns, size * rows, true)
+    var picture = Canvas(size, size, true)
+    var fov = 30.0
+    var distance = radius / math.sin(fov * math.PI / 360) * 1.08
+    draw_to(sheet)
+    clear(background)
+    for i in 0..<count do
+        draw_to(picture)
+        clear(background)
+        var camera = orbit(center, angles[i][0], angles[i][1], distance)
+        camera.fov = fov
+        camera.near = distance * 0.02
+        camera.far = distance * 4 + radius * 4
+        scene_3d(camera, scene, radius * 2.5)
+        draw_to(sheet)
+        var x = double((i % columns) * size)
+        var y = double((i // columns) * size)
+        sprite(picture.texture, x, y)
+        text("{int(angles[i][0])} deg", x + 8, y + 8, 16, Color(220, 224, 232))
+    end
+    screenshot(path)
+    draw_to_window()
+end
 
 # --- Text ------------------------------------------------------------------------------------
 
@@ -2144,6 +2188,13 @@ class Material
     function water(bool on = true, double waves = 1, double size = 2, double speed = 1)
         nat.ap_material_water(this.id, on, waves, size, speed)
     end
+    # Wraps the textures around meshes by position instead of texture coordinates
+    # (triplanar mapping), repeating `tiles` times a unit along each axis of the mesh's own
+    # space: for sculpted meshes (which have no texture coordinates), terrain, and rocks,
+    # with no seams or stretching. 0 goes back to texture coordinates.
+    function triplanar(double tiles = 1)
+        nat.ap_material_triplanar(this.id, tiles)
+    end
     private function set_flag(int bit, bool on)
         var has = this.flags % (bit * 2) >= bit
         if on and not has do
@@ -2153,6 +2204,539 @@ class Material
         end
         nat.ap_material_options(this.id, this.flags)
     end
+end
+
+# --- Sculpting --------------------------------------------------------------------------------
+
+# A solid described by its distance from any point (a signed distance field): spheres,
+# rounded boxes, tapered capsules, lathes, outlines pushed into depth, and tubes, joined with
+# smooth blends, carved, bent, mirrored, roughened with noise, painted with colors and
+# patterns, and tagged with the bones of a rig. Shapes never change: every method returns a
+# new one. mesh() turns a shape into a smooth Mesh; Rig.skin() into a skinned body that bends
+# with the rig's bones.
+#
+#     var s = ap.sculpt
+#     var body = s.ellipsoid(<vector3 0.3 0.25 0.4>).paint(ap.hex("#c96f3b"))
+#     var head = s.sphere(0.2).move(<vector3 0 0.25 0.35>)
+#     var leg = s.capsule(<vector3 0.15 -0.1 0.2>, <vector3 0.17 -0.45 0.22>, 0.07, 0.05)
+#     var fox = body.add(head, 0.12).add(leg.symmetric(), 0.05)    # a soft neck where they meet
+#     fox = fox.fade(ap.hex("#f4e6d4"), -0.1, -0.3)                # a pale belly
+#     var mesh = fox.mesh()
+#
+# Distances are in world units; turns are degrees around x, then y, then z, as for draw().
+# Blends (`smooth` on add, cut, and overlap) are how far the join reaches: a few hundredths of
+# the parts' size gives a crease-free seam, a third of their size melts them together.
+class Shape
+    readonly int op
+    readonly double[] numbers = []
+    readonly Shape[] inside = []
+    readonly double[] points = []
+    readonly string name = ""
+
+    # Joins another shape onto this one, blending the seam over `smooth` units.
+    function add(Shape other, double smooth = 0) returns Shape
+        return Shape(SHAPE_UNION, [math.max(smooth, 0.0)], [this, other])
+    end
+    # Carves another shape out of this one: holes, mouths, eye sockets, grooves.
+    function cut(Shape other, double smooth = 0) returns Shape
+        return Shape(SHAPE_SUBTRACT, [math.max(smooth, 0.0)], [this, other])
+    end
+    # Keeps only where this shape and another overlap.
+    function overlap(Shape other, double smooth = 0) returns Shape
+        return Shape(SHAPE_INTERSECT, [math.max(smooth, 0.0)], [this, other])
+    end
+    function move(vector3 by) returns Shape
+        return Shape(SHAPE_MOVE, [by.x, by.y, by.z], [this])
+    end
+    # Turned by degrees around x, then y, then z, about the shape's origin.
+    function turn(vector3 degrees) returns Shape
+        return Shape(SHAPE_TURN, [degrees.x, degrees.y, degrees.z], [this])
+    end
+    # The same shape `factor` times as large, about its origin.
+    function scale(double factor) returns Shape
+        return Shape(SHAPE_SCALE, [factor], [this])
+    end
+    # Folds space so the side of each axis given (x by default) is the same as the positive
+    # side: a symmetric head, a pair of ears or eyes from one. Faster than symmetric(), but
+    # both sides take the same bone.
+    function mirror(bool x = true, bool y = false, bool z = false) returns Shape
+        return Shape(SHAPE_MIRROR, [1.0 if x else 0.0, 1.0 if y else 0.0, 1.0 if z else 0.0], [this])
+    end
+    # This shape and its reflection across x = 0, with the reflection's bones swapped from
+    # left to right (names ending in _l and _r): build one arm or leg and get both.
+    function symmetric(double smooth = 0) returns Shape
+        return this.add(Shape(SHAPE_REFLECT, [1.0, 0.0, 0.0], [this], [], "swap"), smooth)
+    end
+    # Twisted around y by `degrees` for every unit up: horns, drills, rope, stylized trees.
+    function twist(double degrees) returns Shape
+        return Shape(SHAPE_TWIST, [degrees * math.PI / 180], [this])
+    end
+    # Bent so that x curls toward +y by `degrees` for every unit along x: tusks, claws, arches.
+    function bend(double degrees) returns Shape
+        return Shape(SHAPE_BEND, [degrees * math.PI / 180], [this])
+    end
+    # Grown outward by `by` units, which also rounds every edge.
+    function grow(double by) returns Shape
+        return Shape(SHAPE_ROUND, [by], [this])
+    end
+    # Hollowed into a skin `thickness` thick (cut it open to see inside: bowls, helmets, pipes).
+    function hollow(double thickness) returns Shape
+        return Shape(SHAPE_SHELL, [thickness / 2], [this])
+    end
+    # Roughened by noise moving the surface up to `amount` in and out, features `size` units
+    # across: "smooth" (rolling lumps: rocks, dough, terrain), "ridged" (creases and ridges:
+    # bark, wrinkles, eroded stone), "lumps" (cells bulging out: cobbles, warts, cauliflower),
+    # or "grain" (fine and even). Keep `amount` small next to `size` for a believable surface.
+    function displace(double amount, double size = 0.25, string kind = "smooth", int seed = 1) returns Shape
+        var kinds = ["smooth", "ridged", "lumps", "grain"]
+        var k = kinds.index_of(kind)
+        if k < 0 do
+            throw ValueError("no displacement '{kind}' (there are {", ".join(kinds)})")
+        end
+        return Shape(SHAPE_DISPLACE, [amount, 1 / math.max(size, 1e-4), double(seed), double(k)], [this])
+    end
+    # Colors the shape (parts inside that are painted keep their own color). Where painted
+    # parts blend smoothly, their colors blend too.
+    function paint(Color color) returns Shape
+        return Shape(SHAPE_PAINT, shape_color(color), [this])
+    end
+    # Paints a pattern over the shape's colors: "blotches" (patches, `amount` 0 to 1 of the
+    # surface), "spots" (round spots, `amount` of the cells), "stripes" (wavy bands across
+    # `axis`), or "speckles" (fine grain). `size` is how many units a feature spans and
+    # `softness` how gradually its edge fades.
+    function pattern(Color color, string kind = "blotches", double size = 0.2, double amount = 0.5,
+            double softness = 0.15, string axis = "y", int seed = 3) returns Shape
+        var kinds = ["blotches", "spots", "stripes", "gradient", "speckles"]
+        var k = kinds.index_of(kind)
+        if k < 0 or kind == "gradient" do
+            throw ValueError("no pattern '{kind}' (there are blotches, spots, stripes, and speckles; for a gradient use fade())")
+        end
+        var numbers = shape_color(color)
+        numbers.push(double(k))
+        numbers.push(1 / math.max(size, 1e-4))
+        numbers.push(amount)
+        numbers.push(softness)
+        numbers.push(double(seed))
+        numbers.push(double(shape_axis(axis)))
+        return Shape(SHAPE_PATTERN, numbers, [this])
+    end
+    # Fades the shape's colors toward `color` along an axis: none of it at `from`, all of it at
+    # `to` (a pale belly, dark legs, a sunburnt back, a mossy base).
+    function fade(Color color, double from, double to, string axis = "y") returns Shape
+        var numbers = shape_color(color)
+        for n in [3.0, from, to, 0.0, 0.0, double(shape_axis(axis))] do
+            numbers.push(n)
+        end
+        return Shape(SHAPE_PATTERN, numbers, [this])
+    end
+    # Tags the shape with a bone of the rig it will skin (see Rig.skin): its surface moves
+    # with that bone, blending into the bones of the parts next to it.
+    function bone(string name) returns Shape
+        return Shape(SHAPE_BONE, [0.0], [this], [], name)
+    end
+
+    # The shape as a smooth mesh. `detail` is how many cells span its longest side (96 is good
+    # for a character or prop seen up close; more takes longer and keeps finer features, and
+    # a feature thinner than two cells disappears). `occlusion` darkens creases and hollows
+    # (0 to 1), and `wear` lightens sharp outer edges toward `wear_color` like worn paint or
+    # catching light (0 to 1). Draw it with a Material: its color multiplies the painted
+    # colors, and a surface() material adds texture.
+    function mesh(int detail = 96, double occlusion = 0.6, double wear = 0,
+            Color wear_color = Color(235, 225, 205)) returns Mesh
+        this.measure()
+        double[] program = []
+        this.write(program, null, false)
+        double[] none = []
+        var id = nat.ap_sculpt_mesh(program, program.length, detail, occlusion, wear, wear_color.r,
+            wear_color.g, wear_color.b, false, 0.0, none, 0)
+        if id == 0 do
+            throw ValueError("the shape could not be meshed")
+        end
+        return Mesh(id)
+    end
+    # How far a point is from the surface (negative inside): for collisions against
+    # sculpted things, or for placing things on them.
+    function distance(vector3 point) returns double
+        double[] program = []
+        this.write(program, null, false)
+        return nat.ap_sculpt_distance(program, program.length, point.x, point.y, point.z)
+    end
+    # Where a ray from `origin` along `direction` first meets the surface (null if it misses
+    # within `reach`): for setting eyes, buttons, rivets, and moss right on a sculpted surface,
+    # however blends have moved it.
+    #
+    #     var on_face = head.hit(<vector3 0.04 1.72 1>, <vector3 0 0 -1>)
+    function hit(vector3 origin, vector3 direction, double reach = 10) returns vector3?
+        double[] program = []
+        this.write(program, null, false)
+        var d = direction.normalized()
+        var travelled = 0.0
+        for step in 0..<256 do
+            var p = origin + d * travelled
+            var gap = nat.ap_sculpt_distance(program, program.length, p.x, p.y, p.z)
+            if gap < 1e-4 do
+                return p
+            end
+            travelled += gap * 0.9
+            if travelled > reach do
+                return null
+            end
+        end
+        return null
+    end
+    # The color painted nearest a point.
+    function color_at(vector3 point) returns Color
+        double[] program = []
+        this.write(program, null, false)
+        nat.ap_sculpt_distance(program, program.length, point.x, point.y, point.z)
+        return Color(int(math.round(nat.ap_result(0))), int(math.round(nat.ap_result(1))),
+            int(math.round(nat.ap_result(2))))
+    end
+    # The corners of a box around the shape (loose around blends and noise).
+    function low() returns vector3
+        this.measure()
+        return vector3(nat.ap_result(0), nat.ap_result(1), nat.ap_result(2))
+    end
+    function high() returns vector3
+        this.measure()
+        return vector3(nat.ap_result(3), nat.ap_result(4), nat.ap_result(5))
+    end
+    private function measure()
+        double[] program = []
+        this.write(program, null, false)
+        if not nat.ap_sculpt_bounds(program, program.length) do
+            throw ValueError("the shape is empty")
+        end
+    end
+
+    # Writes the shape as the backend reads it: an operation, its numbers, its outline
+    # points, then the shapes inside. Bones are numbered by `bones` (left out without it);
+    # `swap` trades left and right bones, under a reflection.
+    function write(double[] out, map<string, int>? bones, bool swap) returns void
+        if this.op == SHAPE_BONE do
+            if bones == null do
+                this.inside[0].write(out, bones, swap)
+                return
+            end
+            var name = swap_side(this.name) if swap else this.name
+            if not (name in bones) do
+                throw ValueError("the rig has no bone '{name}' for a part of the shape")
+            end
+            out.push(double(SHAPE_BONE))
+            out.push(double(bones[name]))
+            this.inside[0].write(out, bones, swap)
+            return
+        end
+        out.push(double(this.op))
+        for n in this.numbers do
+            out.push(n)
+        end
+        if this.op == SHAPE_EXTRUDE or this.op == SHAPE_LATHE or this.op == SHAPE_TUBE do
+            var width = 4 if this.op == SHAPE_TUBE else 2
+            out.push(double(this.points.length // width))
+            for n in this.points do
+                out.push(n)
+            end
+        end
+        var flip = swap != (this.op == SHAPE_REFLECT and this.name == "swap")
+        for s in this.inside do
+            s.write(out, bones, flip)
+        end
+    end
+end
+
+const int SHAPE_SPHERE = 1
+const int SHAPE_BOX = 2
+const int SHAPE_ELLIPSOID = 3
+const int SHAPE_CAPSULE = 4
+const int SHAPE_TORUS = 5
+const int SHAPE_CYLINDER = 6
+const int SHAPE_CONE = 7
+const int SHAPE_EXTRUDE = 8
+const int SHAPE_LATHE = 9
+const int SHAPE_TUBE = 10
+const int SHAPE_EMPTY = 11
+const int SHAPE_UNION = 20
+const int SHAPE_SUBTRACT = 21
+const int SHAPE_INTERSECT = 22
+const int SHAPE_MOVE = 30
+const int SHAPE_TURN = 31
+const int SHAPE_SCALE = 32
+const int SHAPE_MIRROR = 33
+const int SHAPE_REFLECT = 34
+const int SHAPE_TWIST = 35
+const int SHAPE_BEND = 36
+const int SHAPE_ROUND = 40
+const int SHAPE_SHELL = 41
+const int SHAPE_DISPLACE = 42
+const int SHAPE_PAINT = 50
+const int SHAPE_PATTERN = 51
+const int SHAPE_BONE = 52
+
+private function shape_color(Color color) returns double[]
+    return [double(color.r) / 255, double(color.g) / 255, double(color.b) / 255]
+end
+private function shape_axis(string axis) returns int
+    var i = ["x", "y", "z"].index_of(axis)
+    if i < 0 do
+        throw ValueError("an axis is \"x\", \"y\", or \"z\", not '{axis}'")
+    end
+    return i
+end
+# A bone's name on the other side: _l and _r (and .L and .R, Left and Right) trade places.
+private function swap_side(string name) returns string
+    for pair in [["_l", "_r"], [".L", ".R"], ["Left", "Right"], ["_L", "_R"]] do
+        if name.ends_with(pair[0]) do
+            return name.slice(0, name.length - pair[0].length) + pair[1]
+        end
+        if name.ends_with(pair[1]) do
+            return name.slice(0, name.length - pair[1].length) + pair[0]
+        end
+    end
+    return name
+end
+
+# Makes shapes (see Shape); use it through `ap.sculpt`, or a shorter name of your own:
+# `var s = ap.sculpt`. Every solid is centered on the origin unless it says otherwise.
+class Sculptor
+    function sphere(double radius, vector3 center = vector3()) returns Shape
+        return Shape(SHAPE_SPHERE, [radius]).move(center)
+    end
+    # A box `size` across (width, height, depth), its edges rounded by `round`.
+    function box(vector3 size, double round = 0, vector3 center = vector3()) returns Shape
+        return Shape(SHAPE_BOX, [size.x / 2, size.y / 2, size.z / 2, math.max(round, 0.0)]).move(center)
+    end
+    # A squashed or stretched sphere with these radii along x, y, and z: bodies, heads,
+    # muscles, pebbles, leaves.
+    function ellipsoid(vector3 radii, vector3 center = vector3()) returns Shape
+        return Shape(SHAPE_ELLIPSOID, [radii.x, radii.y, radii.z]).move(center)
+    end
+    # A rounded rod from one point to another, `radius` thick at the start and `end_radius`
+    # at the end (the same unless given): limbs, fingers, necks, horns, branches, handles.
+    function capsule(vector3 from, vector3 to, double radius, double end_radius = -1) returns Shape
+        var r2 = radius if end_radius < 0 else end_radius
+        return Shape(SHAPE_CAPSULE, [from.x, from.y, from.z, to.x, to.y, to.z, radius, r2])
+    end
+    # A ring lying flat (around y): `radius` to the middle of the tube, `tube` its own radius.
+    function torus(double radius, double tube, vector3 center = vector3()) returns Shape
+        return Shape(SHAPE_TORUS, [radius, tube]).move(center)
+    end
+    # Standing upright, `height` tall, its rims rounded by `round`.
+    function cylinder(double radius, double height, double round = 0, vector3 center = vector3()) returns Shape
+        return Shape(SHAPE_CYLINDER, [radius, height / 2, math.max(round, 0.0)]).move(center)
+    end
+    # Standing upright, `bottom` in radius at its base and `top` at its top (0 for a point),
+    # `height` tall, rounded by `round`.
+    function cone(double bottom, double top, double height, double round = 0,
+            vector3 center = vector3()) returns Shape
+        return Shape(SHAPE_CONE, [bottom, top, height / 2, math.max(round, 0.0)]).move(center)
+    end
+    # A flat outline (points in x and y, in order around it) pushed `depth` deep along z,
+    # its edges rounded by `round`: blades, signs, gears, leaves, logos, cookie-cutter props.
+    function extrude(vector2[] outline, double depth, double round = 0) returns Shape
+        if outline.length < 3 do
+            throw ValueError("an outline needs at least three points")
+        end
+        double[] points = []
+        for p in outline do
+            points.push(p.x)
+            points.push(p.y)
+        end
+        return Shape(SHAPE_EXTRUDE, [depth, math.max(round, 0.0)], [], points)
+    end
+    # An outline spun around the y axis like clay on a wheel: each point is (distance from the
+    # axis, height). Without a `wall` the outline is closed back along the axis into a solid
+    # (a chess piece, a bottle, a mushroom, a column); with one, it is a skin `wall` thick
+    # along the line (a vase, a bowl, a bell, a lampshade).
+    function lathe(vector2[] outline, double wall = 0) returns Shape
+        if outline.length < 2 do
+            throw ValueError("a lathe needs at least two points")
+        end
+        double[] points = []
+        for p in outline do
+            points.push(math.abs(p.x))
+            points.push(p.y)
+        end
+        if wall <= 0 do
+            # a solid: the outline and its mirror image across the axis, so the axis is inside
+            var i = outline.length - 1
+            while i >= 0 do
+                points.push(-math.abs(outline[i].x))
+                points.push(outline[i].y)
+                i -= 1
+            end
+        end
+        return Shape(SHAPE_LATHE, [wall / 2], [], points)
+    end
+    # A tube through points, `radii` thick at each (or the last radius given for the rest):
+    # tails, tentacles, vines, cables, horns. With `smooth` above 1, a curve through the points
+    # is followed in that many steps between each two, so a few points make a flowing shape.
+    function tube(vector3[] points, double[] radii, int smooth = 6) returns Shape
+        if points.length == 0 or radii.length == 0 do
+            throw ValueError("a tube needs points and radii")
+        end
+        var path = points
+        double[] thickness = []
+        for i in 0..<points.length do
+            thickness.push(radii[math.min(i, radii.length - 1)])
+        end
+        if smooth > 1 and points.length > 2 do
+            vector3[] curved = []
+            double[] r = []
+            for i in 0..<points.length - 1 do
+                var p0 = points[math.max(i - 1, 0)]
+                var p1 = points[i]
+                var p2 = points[i + 1]
+                var p3 = points[math.min(i + 2, points.length - 1)]
+                for k in 0..<smooth do
+                    var t = double(k) / double(smooth)
+                    curved.push(catmull_rom(p0, p1, p2, p3, t))
+                    r.push(thickness[i] + (thickness[i + 1] - thickness[i]) * t)
+                end
+            end
+            curved.push(points[points.length - 1])
+            r.push(thickness[thickness.length - 1])
+            path = curved
+            thickness = r
+        end
+        double[] numbers = []
+        for i, p in path do
+            numbers.push(p.x)
+            numbers.push(p.y)
+            numbers.push(p.z)
+            numbers.push(thickness[i])
+        end
+        return Shape(SHAPE_TUBE, [], [], numbers)
+    end
+    # Nothing at all: a start for joining shapes in a loop.
+    function empty() returns Shape
+        return Shape(SHAPE_EMPTY)
+    end
+    # Several shapes joined, blending each seam over `smooth` units.
+    function join(Shape[] shapes, double smooth = 0) returns Shape
+        if shapes.length == 0 do
+            return this.empty()
+        end
+        if shapes.length == 1 do
+            return shapes[0]
+        end
+        # halves, so long lists stay shallow
+        var middle = shapes.length // 2
+        return this.join(shapes.slice(0, middle), smooth).add(this.join(shapes.slice(middle), smooth), smooth)
+    end
+end
+# The Sculptor that makes shapes: `ap.sculpt.sphere(0.5)`.
+var sculpt = Sculptor()
+
+private function catmull_rom(vector3 p0, vector3 p1, vector3 p2, vector3 p3, double t) returns vector3
+    var t2 = t * t
+    var t3 = t2 * t
+    return (p1 * 2 + (p2 - p0) * t + (p0 * 2 - p1 * 5 + p2 * 4 - p3) * t2 +
+        (p1 * 3 - p0 - p2 * 3 + p3) * t3) * 0.5
+end
+
+# Coherent noise: a smooth random value about -1 to 1 that changes gradually through space
+# (terrain, clouds, wobble, placement). `seed` picks a different pattern.
+function noise(vector3 point, int seed = 0) returns double
+    return nat.ap_noise(point.x, point.y, point.z, seed)
+end
+# Noise in `octaves` layers, each twice as fine and half as strong: natural detail at every
+# scale, about -1 to 1.
+function fbm(vector3 point, int octaves = 5, int seed = 0) returns double
+    return nat.ap_fbm(point.x, point.y, point.z, octaves, seed)
+end
+# Cellular noise: the distance (0 to about 1) to the nearest of points scattered one per unit
+# cell: cobbles, cracks, scales, crystal, foam.
+function cells(vector3 point, int seed = 0) returns double
+    return nat.ap_cells(point.x, point.y, point.z, seed)
+end
+
+# --- Surfaces ---------------------------------------------------------------------------------
+
+# The kinds of procedural surface surface() paints, and their usual colors (base, second,
+# accent), roughness, and metalness.
+private string[] surface_kinds = ["stone", "wood", "metal", "rust", "fabric", "leather", "skin",
+    "scales", "bark", "brick", "tiles", "ground", "plaster", "marble", "sand", "plastic", "fur"]
+private function surface_defaults(int kind) returns double[]
+    # base rgb, second rgb, accent rgb, roughness, metallic, bump, tiles a unit
+    match kind
+        case 0 do
+            return [128, 124, 116, 158, 152, 140, 62, 58, 54, 0.85, 0, 1.2, 0.6]
+        case 1 do
+            return [150, 98, 56, 112, 68, 36, 70, 42, 22, 0.65, 0, 0.6, 0.8]
+        case 2 do
+            return [178, 180, 186, 150, 152, 158, 222, 224, 228, 0.35, 1, 0.3, 1.0]
+        case 3 do
+            return [140, 138, 134, 120, 116, 110, 132, 62, 30, 0.4, 1, 0.9, 0.8]
+        case 4 do
+            return [70, 90, 140, 84, 106, 156, 40, 52, 84, 0.95, 0, 0.8, 2.0]
+        case 5 do
+            return [112, 66, 38, 96, 54, 30, 58, 32, 18, 0.55, 0, 0.7, 2.0]
+        case 6 do
+            return [226, 176, 146, 214, 160, 132, 196, 112, 104, 0.55, 0, 0.35, 2.0]
+        case 7 do
+            return [72, 120, 72, 96, 150, 84, 30, 48, 32, 0.45, 0, 1.0, 0.8]
+        case 8 do
+            return [104, 82, 62, 128, 104, 80, 44, 34, 26, 0.9, 0, 1.4, 1.0]
+        case 9 do
+            return [160, 76, 52, 136, 60, 44, 196, 188, 172, 0.85, 0, 1.0, 0.5]
+        case 10 do
+            return [210, 206, 196, 190, 186, 176, 120, 116, 108, 0.35, 0, 0.8, 1.0]
+        case 11 do
+            return [110, 88, 62, 92, 104, 56, 140, 134, 124, 0.95, 0, 0.9, 0.5]
+        case 12 do
+            return [226, 220, 206, 214, 206, 190, 186, 176, 160, 0.9, 0, 0.4, 0.5]
+        case 13 do
+            return [232, 230, 226, 220, 218, 214, 96, 98, 104, 0.25, 0, 0.2, 0.5]
+        case 14 do
+            return [214, 186, 136, 196, 166, 116, 240, 226, 196, 0.95, 0, 0.6, 0.5]
+        case 15 do
+            return [210, 60, 50, 200, 56, 48, 230, 90, 80, 0.4, 0, 0.1, 1.0]
+        else do
+            return [168, 120, 78, 196, 156, 110, 74, 50, 32, 0.95, 0, 1.2, 1.5]
+    end
+end
+# A procedural material: tileable color, bumps, and roughness painted in code, wrapped around
+# whatever it draws by position (triplanar), so sculpted meshes need no texture coordinates.
+# `kind` is one of "stone", "wood", "metal", "rust", "fabric", "leather", "skin", "scales",
+# "bark", "brick", "tiles", "ground", "plaster", "marble", "sand", "plastic", or "fur";
+# `color`, `second`, and `accent` change its colors (the accent is cracks, mortar, rust,
+# veins, scratches), `tiles` how many times its pattern repeats in a unit, `bump` how deep its
+# relief looks, and `size` the textures' pixels across.
+#
+#     var rock = ap.surface("stone")
+#     var hull = ap.surface("metal", ap.hex("#8a9099"))
+#     var coat = ap.surface("fur", ap.hex("#c96f3b"), null, null, 4)
+#     ap.draw_material(boulder, rock, position)
+#
+# With a sculpted mesh's painted colors, give `color` as white (ap.WHITE for all three) so the
+# paint shows through and the surface adds only its texture.
+function surface(string kind, Color? color = null, Color? second = null, Color? accent = null,
+        double tiles = -1, double bump = -1, double roughness = -1, int seed = 1,
+        int size = 512) returns Material
+    var k = surface_kinds.index_of(kind)
+    if k < 0 do
+        throw ValueError("no surface '{kind}' (there are {", ".join(surface_kinds)})")
+    end
+    var d = surface_defaults(k)
+    var base = color otherwise Color(int(d[0]), int(d[1]), int(d[2]))
+    var other = second otherwise (Color(int(d[3]), int(d[4]), int(d[5])) if color == null else base.brightness(0.88))
+    var mark = accent otherwise (Color(int(d[6]), int(d[7]), int(d[8])) if color == null else base.brightness(0.55))
+    var rough = roughness if roughness >= 0 else d[9]
+    var depth = bump if bump >= 0 else d[11]
+    var repeat = tiles if tiles > 0 else d[12]
+    var id = nat.ap_surface_make(k, size, 4, seed, base.r, base.g, base.b, other.r, other.g, other.b,
+        mark.r, mark.g, mark.b, rough, d[10], depth)
+    if id == 0 do
+        throw ValueError("the surface could not be made")
+    end
+    var normal = int(nat.ap_result(0))
+    var bumps = int(nat.ap_result(1))
+    var material = Material(WHITE, 1, 1, Texture(id))
+    material.normal_map(Texture(normal), 1)
+    material.surface_map(Texture(bumps))
+    material.triplanar(repeat)
+    return material
 end
 
 # --- Models ----------------------------------------------------------------------------------
@@ -3864,6 +4448,15 @@ class Part
     Color tint
     string name
 end
+# A skinned mesh of a Rig (see Rig.skin): its vertices follow the bones they are weighted
+# to, measured from where the bones were when it was made.
+class Skin
+    Mesh mesh
+    Material? material
+    Mat4[] binds
+    Color tint
+    string name
+end
 # A sphere (or a capsule, with an `end`) moving with a bone, that dangling chains and capes
 # stay out of.
 class Collider
@@ -3914,6 +4507,7 @@ end
 class Rig
     Bone[] bones = []
     Part[] parts = []
+    Skin[] skins = []
     Collider[] colliders = []
     # The pose drawn: what animators and clips write, and procedural tools adjust.
     Pose pose = Pose(0)
@@ -3996,7 +4590,59 @@ class Rig
         this.parts.push(Part(this.index(bone), null, model, null, transform(offset, rotation,
             size), tint, name))
     end
-    # Takes away the parts with a name (or every part of a bone, given its name).
+    # Dresses the rig in one smooth body sculpted as a Shape around its rest pose, which
+    # bends with the bones like a character from a modelling program: no seams or gaps at
+    # the joints. Tag the shape's parts with bone() so each follows its bone, blending
+    # `blend` units into its neighbors (a twentieth of the body's size unless given); a shape
+    # without tags follows the nearest bones. `detail`, `occlusion`, and `wear` are as for
+    # Shape.mesh(). Returns the mesh.
+    #
+    #     var torso = s.ellipsoid(<vector3 0.2 0.3 0.15>, <vector3 0 1.2 0>).bone("chest")
+    #     var arm = s.capsule(<vector3 0.22 1.4 0>, <vector3 0.5 1.1 0>, 0.07, 0.05).bone("upper_arm_l")
+    #     rig.skin(torso.add(arm.symmetric(), 0.06), skin_material)
+    function skin(Shape shape, Material? material = null, int detail = 110, double blend = -1,
+            double occlusion = 0.6, double wear = 0, Color wear_color = Color(235, 225, 205),
+            Color tint = WHITE, string name = "") returns Mesh
+        var rest = this.rest_matrices()
+        double[] program = []
+        shape.write(program, this.names, false)
+        double[] segments = []
+        for b in this.bones do
+            var a = rest[b.index].transform_point(vector3())
+            var e = rest[b.index].transform_point(b.tip)
+            for n in [double(b.index), a.x, a.y, a.z, e.x, e.y, e.z] do
+                segments.push(n)
+            end
+        end
+        var low = shape.low()
+        var high = shape.high()
+        var reach = blend
+        if reach < 0 do
+            reach = math.max(math.max(high.x - low.x, high.y - low.y), high.z - low.z) * 0.05
+        end
+        var id = nat.ap_sculpt_mesh(program, program.length, detail, occlusion, wear, wear_color.r,
+            wear_color.g, wear_color.b, true, reach, segments, this.bones.length)
+        if id == 0 do
+            throw ValueError("the shape could not be meshed")
+        end
+        var mesh = Mesh(id)
+        Mat4[] binds = []
+        for m in rest do
+            binds.push(m.inverted())
+        end
+        this.skins.push(Skin(mesh, material, binds, tint, name))
+        return mesh
+    end
+    # Where each bone is in the rig at rest (ignoring the pose).
+    function rest_matrices() returns Mat4[]
+        Mat4[] found = []
+        for b in this.bones do
+            var local = Mat4.translation(b.rest_position) * b.rest_turn.to_matrix() * Mat4.scaling(b.rest_scale)
+            found.push(local if b.parent < 0 else found[b.parent] * local)
+        end
+        return found
+    end
+    # Takes away the parts and skins with a name (or every part of a bone, given its name).
     function remove_parts(string name)
         Part[] kept = []
         var bone = this.names[name] if name in this.names else -1
@@ -4006,6 +4652,13 @@ class Rig
             end
         end
         this.parts = kept
+        Skin[] skins = []
+        for k in this.skins do
+            if k.name != name do
+                skins.push(k)
+            end
+        end
+        this.skins = skins
     end
     # A sphere (or capsule from `start` to `finish`) with a bone, in the bone's space, that
     # dangling chains and capes keep out of.
@@ -4372,9 +5025,20 @@ class Rig
         this.solve()
     end
 
-    # Draws every part (and the capes) where the bones are.
+    # Draws every part and skin (and the capes) where the bones are.
     function draw(Color tint = WHITE)
         this.solve()
+        for k in this.skins do
+            Mat4[] joints = []
+            for i, bind in k.binds do
+                joints.push(this.bones[i].global * bind)
+            end
+            var c = Color(k.tint.r * tint.r // 255, k.tint.g * tint.g // 255, k.tint.b * tint.b // 255,
+                k.tint.a * tint.a // 255)
+            var material = k.material
+            nat.ap_mesh_draw_skinned(k.mesh.id, material_id(material), this.placement, joints,
+                joints.length, c.r, c.g, c.b, c.a)
+        end
         for p in this.parts do
             var m = this.placement * this.bones[p.bone].global * p.offset
             var c = Color(p.tint.r * tint.r // 255, p.tint.g * tint.g // 255, p.tint.b * tint.b // 255,
@@ -4459,6 +5123,325 @@ class Rig
             nat.ap_model_node_set(model.id, node, position.x, position.y, position.z, turn.x,
                 turn.y, turn.z, turn.w, b.rest_scale.x * s.x, b.rest_scale.y * s.y,
                 b.rest_scale.z * s.z)
+        end
+    end
+end
+
+# --- Animation: legs that walk by themselves -------------------------------------------------
+
+private class GaitLeg
+    string upper
+    string lower
+    string foot
+    int group
+    # Where the ankle rests, in the rig's space, which way the knee bends, where the hip is,
+    # and how long the leg is.
+    vector3 home
+    vector3 knee
+    vector3 hip
+    double length
+    vector3 planted = vector3()
+    vector3 from = vector3()
+    vector3 to = vector3()
+    double t = 0
+    bool stepping = false
+    double duration = 0.3
+    double last_phase = 0
+end
+private class GaitArm
+    string bone
+    int leg
+    double degrees
+    Spring swing = Spring(0, 2.5, 0.7)
+end
+
+# Procedural walking for any number of legs: each foot stays planted where it landed (no
+# sliding) while the body moves on, then swings ahead in an arc to land half a step in front,
+# the legs of each group in turn (left and right for two legs; diagonal pairs for four;
+# alternating triangles for six) on one rhythm that quickens with speed. Standing still, feet
+# step back under the body; turning on the spot, they shuffle round. The body bobs with each
+# step, sinks as the legs spread, and leans into speeding up, slowing down, and turning,
+# through springs, and arms can swing with the opposite legs, so motion stays fluid at any
+# speed and on any ground. For rigs with two-bone legs (thigh, shin, and the foot, whose
+# origin is the ankle): sculpted, built by hand, from humanoid(), or from a model.
+#
+#     var gait = ap.Gait(rig, "hips")
+#     gait.leg("thigh_l", "shin_l", "foot_l", 0)
+#     gait.leg("thigh_r", "shin_r", "foot_r", 1)
+#     gait.arm("upper_arm_l", "foot_r")
+#     gait.arm("upper_arm_r", "foot_l")
+#     ...
+#     rig.place(position, heading)
+#     idle.sample(rig, ap.time())    # or rig.rest(): the upper body's own motion
+#     gait.update(velocity)          # world units per second
+#     rig.simulate()
+#     rig.draw()
+#
+# Give `ground` a collision World to step on stairs and slopes. stepped() lists the feet that
+# landed this frame (for footstep sounds and dust).
+class Gait
+    Rig rig
+    # The bone that carries the body (hips, pelvis, root): it bobs, sinks, and leans.
+    string body = ""
+    # The longest step (in units at the rig's size; 0 makes it 0.85 of the longest leg), and
+    # the longest and shortest a whole cycle of steps takes, in seconds: slow walks take
+    # shorter steps at the longest cycle, faster ones longer steps, then quicker ones.
+    double stride = 0
+    double slowest = 1.1
+    double quickest = 0.5
+    # How high feet lift, how much the body bobs (units), and how far it leans (degrees per
+    # unit a second it speeds up, and per unit a second of speed).
+    double lift = 0.1
+    double bob = 0.03
+    double lean = 3
+    double speed_lean = 4
+    # Collision geometry to plant feet on (null: the ground is level with the rig's place).
+    World? ground = null
+    private GaitLeg[] legs = []
+    private GaitArm[] arms = []
+    private Spring3 tilt = Spring3(vector3(), 2.2, 0.55)
+    private Spring rise = Spring(0, 3.5, 0.6)
+    private Spring drop = Spring(0, 4, 0.8)
+    private vector3 last_velocity = vector3()
+    private string[] landed = []
+    private bool started = false
+    private bool moving = false
+    private bool starting = false
+    private double phase = 0
+
+    constructor(Rig rig, string body = "")
+        this.rig = rig
+        this.body = body
+    end
+    # Adds a leg: the bones from the hip down (upper, lower, and the foot, whose origin is the
+    # ankle). Legs of the same `group` step together; groups take turns.
+    function leg(string upper, string lower, string foot, int group = 0)
+        var rest = this.rig.rest_matrices()
+        var ankle = rest[this.rig.index(foot)].transform_point(vector3())
+        var hip = rest[this.rig.index(upper)].transform_point(vector3())
+        var knee = rest[this.rig.index(lower)].transform_point(vector3())
+        # knees bend forward (+z), unless the leg already bends some other way at rest
+        var line = ankle - hip
+        var out = knee - hip - line * ((knee - hip).dot(line) / math.max(line.length_squared(), 1e-9))
+        var bend = out.normalized() if out.length() > 1e-4 else <vector3 0 0 1>
+        var length = (knee - hip).length() + (ankle - knee).length()
+        this.legs.push(GaitLeg(upper, lower, foot, math.max(group, 0), ankle, bend, hip, length))
+    end
+    # Swings an arm (by its upper bone) back and forth with a leg (by its foot bone),
+    # `degrees` each way at a full step: give each arm the opposite leg, as people walk.
+    function arm(string bone, string with_foot, double degrees = 22)
+        for i, l in this.legs do
+            if l.foot == with_foot do
+                this.arms.push(GaitArm(bone, i, degrees))
+                return
+            end
+        end
+        throw ValueError("the gait has no leg with the foot '{with_foot}'")
+    end
+    # The feet (by foot bone) that landed during the last update.
+    function stepped() returns string[]
+        return this.landed
+    end
+    # Whether any foot is in the air.
+    function stepping() returns bool
+        for l in this.legs do
+            if l.stepping do
+                return true
+            end
+        end
+        return false
+    end
+    private function ground_at(vector3 point, double ankle) returns vector3
+        var world = this.ground
+        var base = this.rig.placement.transform_point(vector3())
+        if world == null do
+            return vector3(point.x, base.y + ankle, point.z)
+        end
+        var hit = world.raycast(Ray(vector3(point.x, base.y + 1.0, point.z), <vector3 0 -1 0>), 3.0)
+        if not hit.found do
+            return vector3(point.x, base.y + ankle, point.z)
+        end
+        return vector3(point.x, hit.point.y + ankle, point.z)
+    end
+    private function under(GaitLeg l, double size) returns vector3
+        return this.ground_at(this.rig.placement.transform_point(l.home), l.home.y * size)
+    end
+    # Moves the legs and body on by `dt` seconds (delta() unless given), with the rig moving at
+    # `velocity` (world units a second). Call it after placing and posing the rig, before
+    # simulate() and draw().
+    function update(vector3 velocity, double dt = -1)
+        var h = dt if dt >= 0 else delta()
+        this.landed = []
+        if this.legs.length == 0 do
+            return
+        end
+        var m = this.rig.placement
+        var size = m.transform_direction(<vector3 1 0 0>).length()
+        var flat = vector3(velocity.x, 0, velocity.z)
+        var speed = flat.length()
+        var heading = flat * (1 / speed) if speed > 1e-6 else vector3()
+        var longest = 0.0
+        var groups = 1
+        for l in this.legs do
+            longest = math.max(longest, l.length)
+            groups = math.max(groups, l.group + 1)
+        end
+        var reach = (this.stride if this.stride > 0 else longest * 0.85) * size
+        if not this.started do
+            for l in this.legs do
+                l.planted = this.under(l, size)
+            end
+            this.last_velocity = velocity
+            this.started = true
+        end
+        # One cycle: every group swings once, in its share of it, while the others stand. A
+        # cycle covers two steps' length of ground.
+        var cycle = math.clamp(2 * reach / math.max(speed, 1e-6), this.quickest, this.slowest)
+        var share = 1.0 / double(groups)
+        var swing_part = share * (0.8 + 0.2 * math.clamp((this.slowest - cycle) / math.max(this.slowest - this.quickest, 1e-6), 0.0, 1.0))
+        var stance = speed * cycle * (1 - swing_part)
+        var walking = speed > 0.05 * size
+        if walking and not this.moving do
+            # set off with the first group's swing, at double pace until the next group's turn,
+            # which comes as the body has moved half a step past its feet
+            this.phase = 0
+            this.starting = true
+            this.moving = true
+            for l in this.legs do
+                var p0 = this.phase + double(l.group) * share
+                l.last_phase = p0 - math.floor(p0)
+                if l.last_phase < swing_part and not l.stepping do
+                    l.from = l.planted
+                    l.stepping = true
+                end
+            end
+        else if not walking do
+            this.moving = false
+        end
+        if walking do
+            this.phase = this.phase + h / cycle * (2.0 if this.starting else 1.0)
+            if this.phase >= share do
+                this.starting = false
+            end
+            this.phase = this.phase - math.floor(this.phase)
+            for l in this.legs do
+                var p = this.phase + double(l.group) * share
+                p = p - math.floor(p)
+                if p < l.last_phase and not l.stepping do
+                    l.from = l.planted
+                    l.stepping = true
+                end
+                l.last_phase = p
+                if l.stepping do
+                    l.duration = swing_part * cycle
+                    l.t = math.min(p / swing_part, 1.0)
+                    var left = (1 - l.t) * l.duration
+                    l.to = this.ground_at(this.under(l, size) + flat * left + heading * (stance * 0.5),
+                        l.home.y * size)
+                end
+            end
+        else do
+            # standing or turning on the spot: feet off from under the body step back under
+            # it, one group at a time
+            var busy = -1
+            for l in this.legs do
+                if l.stepping do
+                    busy = l.group
+                end
+            end
+            if busy < 0 do
+                var chosen = -1
+                var most = 0.0
+                for l in this.legs do
+                    var off = this.under(l, size) - l.planted
+                    var drift = vector3(off.x, 0, off.z).length()
+                    if drift > reach * 0.12 and drift > most do
+                        most = drift
+                        chosen = l.group
+                    end
+                end
+                if chosen >= 0 do
+                    for l in this.legs do
+                        if l.group == chosen do
+                            l.from = l.planted
+                            l.t = 0
+                            l.duration = this.slowest * share * 0.6
+                            l.stepping = true
+                        end
+                    end
+                end
+            end
+            for l in this.legs do
+                if l.stepping do
+                    l.t = math.min(1.0, l.t + h / math.max(l.duration, 1e-3))
+                    l.to = this.under(l, size)
+                end
+            end
+        end
+        # Feet in the air arc toward where they land; planted feet stay put.
+        var swing = 0.0
+        vector3[] targets = []
+        for l in this.legs do
+            var target = l.planted
+            if l.stepping do
+                var e = ease(EASE_IN_OUT, l.t) * 0.75 + l.t * 0.25
+                var arc = math.sin(l.t * math.PI)
+                var high = this.lift * size * math.min(1.0, 0.3 + (l.from - l.to).length() / math.max(reach, 1e-6))
+                target = l.from.lerp(l.to, e) + <vector3 0 1 0> * (high * arc)
+                swing = math.max(swing, arc)
+                if l.t >= 1 or (walking and l.last_phase >= swing_part) do
+                    l.stepping = false
+                    l.planted = l.to
+                    target = l.to
+                    this.landed.push(l.foot)
+                end
+            end
+            targets.push(target)
+        end
+        var inverse = m.inverted()
+        # The body: up as a foot passes under it, sinking as the legs spread, leaning into
+        # changes of speed and into its speed.
+        if this.body != "" do
+            var pace = math.min(1.0, speed / math.max(reach, 1e-6) * 1.5)
+            var lift = this.rise.update(swing * this.bob * pace, h)
+            var need = 0.0
+            for i, l in this.legs do
+                var gap = targets[i] - m.transform_point(l.hip)
+                var across = vector3(gap.x, 0, gap.z).length()
+                var leg = l.length * size
+                var height = math.sqrt(math.max(leg * leg - across * across, 0.0))
+                need = math.max(need, -gap.y - height)
+            end
+            # (a heel lifting makes up the rest, as it does in people)
+            var down = this.drop.update(math.max(need, 0.0) * 0.6 / math.max(size, 1e-6), h)
+            var acceleration = (velocity - this.last_velocity) * (1 / math.max(h, 1e-4))
+            var local = inverse.transform_direction(acceleration) * (1 / math.max(size * size, 1e-6))
+            var moving = inverse.transform_direction(flat) * (1 / math.max(size * size, 1e-6))
+            var want = vector3(math.clamp(local.z * this.lean * 0.05 + moving.z * this.speed_lean, -25.0, 25.0), 0,
+                math.clamp(-local.x * this.lean * 0.05, -20.0, 20.0))
+            var t = this.tilt.update(want, h)
+            this.rig.shift(this.body, vector3(0, lift - down, 0))
+            this.rig.turn(this.body, vector3(t.x, 0, t.z))
+        end
+        for i, l in this.legs do
+            var pole = m.transform_point(l.home + <vector3 0 0.5 0> + l.knee * 0.6)
+            this.rig.reach(l.upper, l.lower, l.foot, targets[i], pole)
+        end
+        # arms swing with the opposite leg: forward as its foot is behind
+        for a in this.arms do
+            var l = this.legs[a.leg]
+            var along = (inverse.transform_point(targets[a.leg]) - l.home).z / math.max(reach * 0.5 / size, 1e-4)
+            var angle = a.swing.update(math.clamp(along, -1.2, 1.2) * a.degrees, h)
+            this.rig.turn(a.bone, vector3(angle, 0, 0))
+        end
+        this.last_velocity = velocity
+    end
+    # Puts every foot back under the body at once (after a teleport, a respawn, or a cut).
+    function reset()
+        this.started = false
+        this.moving = false
+        for l in this.legs do
+            l.stepping = false
         end
     end
 end
@@ -4954,6 +5937,30 @@ class Clip
         end
         return found
     end
+    # Follow-through: each bone of a chain (from the root out: spine, chest, neck, head; or
+    # the joints of a tail, an arm, an ear) moves `delay` seconds after the one before it,
+    # so motion ripples outward instead of every joint moving at once, as in hand-made
+    # animation. Keys move later in time (wrapping around a looping clip).
+    function overlap(string[] chain, double delay = 0.04)
+        for i, name in chain do
+            if i == 0 do
+                continue
+            end
+            var shift = delay * double(i)
+            for n, track in this.tracks do
+                if track.bone != name do
+                    continue
+                end
+                var moved = Track(track.bone, track.kind)
+                for k, time in track.times do
+                    var later = this.wrap(time + shift) if this.loop else math.min(time + shift, this.length)
+                    moved.key(later, track.values[k], track.eases[k])
+                end
+                this.tracks[n] = moved
+            end
+        end
+        this.bound_tracks = -1
+    end
     # A copy with its left and right swapped: bones named with `left` and `right` (by
     # default "_l" and "_r") trade keys, and every turn and move is reflected across the
     # rig's middle (for rigs that face +z with x to the side). Shifted by `shift` seconds, the
@@ -5216,14 +6223,16 @@ end
 
 # --- Animation: a ready-made character -------------------------------------------------------
 
-# A person built from parts, ready to animate: `height` units tall, standing on the origin and
-# facing +z, with the bones hips, spine, chest, neck, head, and for each side (_l and _r)
-# shoulder, upper_arm, lower_arm, hand, thigh, shin, and foot. Colliders keep capes and hair
-# off the body. Change any part (remove_parts, part, attach), or animate it with
-# humanoid_moves().
+# A person ready to animate: `height` units tall, standing on the origin and facing +z, with
+# the bones hips, spine, chest, neck, head, and for each side (_l and _r) shoulder,
+# upper_arm, lower_arm, hand, thigh, shin, and foot. Its body is one sculpted, skinned mesh
+# (the skin "body", and "hair" for the hair) that bends smoothly at every joint; with
+# `sculpted` false it is built from separate parts instead, as before. Colliders keep capes
+# and hair off the body. Change it (remove_parts, part, attach, skin), animate it with
+# humanoid_moves(), or let a Gait walk it.
 function humanoid(double height = 1.8, Color skin = Color(232, 182, 148),
         Color shirt = Color(60, 96, 170), Color pants = Color(58, 54, 66),
-        Color shoes = Color(84, 56, 40), Color hair = Color(70, 44, 30)) returns Rig
+        Color shoes = Color(84, 56, 40), Color hair = Color(70, 44, 30), bool sculpted = true) returns Rig
     var k = height / 1.8
     var rig = Rig()
     rig.bone("hips", "", <vector3 0 0.98 0> * k)
@@ -5234,7 +6243,7 @@ function humanoid(double height = 1.8, Color skin = Color(232, 182, 148),
     rig.find("head").tip = <vector3 0 0.26 0> * k
     for side in ["_l", "_r"] do
         var x = 1.0 if side == "_l" else -1.0
-        rig.bone("shoulder" + side, "chest", vector3(0.07 * x, 0.2, 0) * k)
+        rig.bone("shoulder" + side, "chest", vector3(0.085 * x, 0.2, 0) * k)
         rig.bone("upper_arm" + side, "shoulder" + side, vector3(0.12 * x, 0, 0) * k)
         rig.bone("lower_arm" + side, "upper_arm" + side, <vector3 0 -0.29 0> * k)
         rig.bone("hand" + side, "lower_arm" + side, <vector3 0 -0.26 0> * k)
@@ -5243,6 +6252,17 @@ function humanoid(double height = 1.8, Color skin = Color(232, 182, 148),
         rig.bone("shin" + side, "thigh" + side, <vector3 0 -0.42 0> * k)
         rig.bone("foot" + side, "shin" + side, <vector3 0 -0.42 0> * k)
         rig.find("foot" + side).tip = <vector3 0 -0.06 0.16> * k
+    end
+    if sculpted do
+        var body = humanoid_body(k, skin, shirt, pants, shoes)
+        rig.skin(body, Material(WHITE, 0, 0.62), 150,
+            0.045 * k, 0.55, 0.0, Color(235, 225, 205), WHITE, "body")
+        rig.skin(humanoid_hair(k, hair), Material(WHITE, 0, 0.7), 110, 0.05 * k, 0.5, 0.0,
+            Color(235, 225, 205), WHITE, "hair")
+        rig.skin(humanoid_face(k, skin, body), Material(WHITE, 0, 0.3), 90, 0.05 * k, 0.0, 0.0,
+            Color(235, 225, 205), WHITE, "face")
+        humanoid_colliders(rig, k)
+        return rig
     end
     var skin_m = Material(skin, 0, 0.6)
     var shirt_m = Material(shirt, 0, 0.75)
@@ -5269,14 +6289,74 @@ function humanoid(double height = 1.8, Color skin = Color(232, 182, 148),
         rig.part("thigh" + side, limb(0.42 * k, 0.085 * k, 0.062 * k), pants_m)
         rig.part("shin" + side, limb(0.42 * k, 0.062 * k, 0.046 * k), pants_m)
         rig.part("foot" + side, ball, shoes_m, size(0, -0.04, 0.045), vector3(), size(0.11, 0.09, 0.26))
-        rig.collider("thigh" + side, 0.085 * k, vector3(), size(0, -0.42, 0))
-        rig.collider("shin" + side, 0.065 * k, vector3(), size(0, -0.42, 0))
-        rig.collider("upper_arm" + side, 0.06 * k, vector3(), size(0, -0.29, 0))
     end
-    rig.collider("hips", 0.17 * k, size(0, -0.02, 0), size(0, 0.2, 0))
-    rig.collider("chest", 0.19 * k, size(0, -0.05, -0.01), size(0, 0.16, -0.01))
-    rig.collider("head", 0.14 * k, size(0, 0.13, 0))
+    humanoid_colliders(rig, k)
     return rig
+end
+private function humanoid_colliders(Rig rig, double k)
+    for side in ["_l", "_r"] do
+        rig.collider("thigh" + side, 0.085 * k, vector3(), <vector3 0 -0.42 0> * k)
+        rig.collider("shin" + side, 0.065 * k, vector3(), <vector3 0 -0.42 0> * k)
+        rig.collider("upper_arm" + side, 0.06 * k, vector3(), <vector3 0 -0.29 0> * k)
+    end
+    rig.collider("hips", 0.17 * k, <vector3 0 -0.02 0> * k, <vector3 0 0.2 0> * k)
+    rig.collider("chest", 0.19 * k, <vector3 0 -0.05 -0.01> * k, <vector3 0 0.16 -0.01> * k)
+    rig.collider("head", 0.14 * k, <vector3 0 0.13 0> * k)
+end
+# The sculpted body of humanoid(), around its rest pose (in units of a 1.8 tall person times
+# `k`): each part tagged with its bone, joined with soft seams, the arms and legs clear of the
+# body so they part cleanly when they move.
+private function humanoid_body(double k, Color skin, Color shirt, Color pants, Color shoes) returns Shape
+    var s = sculpt
+    var v = function(double x, double y, double z) => vector3(x, y, z) * k
+    var hips = s.ellipsoid(v(0.155, 0.12, 0.105), v(0, 0.975, -0.005)).bone("hips").paint(pants)
+    var belly = s.ellipsoid(v(0.14, 0.13, 0.098), v(0, 1.12, 0.006)).bone("spine").paint(shirt)
+    var chest = s.ellipsoid(v(0.152, 0.15, 0.11), v(0, 1.33, 0)).bone("chest").paint(shirt)
+    var torso = hips.add(belly, 0.07 * k).add(chest, 0.07 * k)
+    var neck = s.capsule(v(0, 1.44, -0.005), v(0, 1.6, 0.008), 0.047 * k).bone("neck").paint(skin)
+    var skull = s.ellipsoid(v(0.098, 0.12, 0.11), v(0, 1.715, 0.008)).bone("head")
+    var jaw = s.ellipsoid(v(0.078, 0.06, 0.085), v(0, 1.645, 0.03)).bone("head")
+    var nose = s.capsule(v(0, 1.71, 0.105), v(0, 1.678, 0.128), 0.013 * k, 0.019 * k).bone("head")
+    var ear = s.ellipsoid(v(0.014, 0.03, 0.02), v(0.097, 1.7, 0.0)).bone("head").mirror()
+    var head = skull.add(jaw, 0.045 * k).add(nose, 0.012 * k).add(ear, 0.012 * k).paint(skin)
+    var shoulder = s.capsule(v(0.1, 1.435, 0), v(0.2, 1.44, 0), 0.046 * k).bone("shoulder_l").paint(shirt)
+    var upper = s.capsule(v(0.205, 1.44, 0), v(0.205, 1.17, 0), 0.046 * k, 0.04 * k).bone("upper_arm_l").paint(shirt)
+    var fore = s.capsule(v(0.205, 1.16, 0), v(0.205, 0.93, 0.004), 0.039 * k, 0.03 * k).bone("lower_arm_l").paint(skin)
+    var palm = s.ellipsoid(v(0.021, 0.055, 0.04), v(0.205, 0.865, 0.008)).bone("hand_l")
+    var thumb = s.capsule(v(0.198, 0.9, 0.03), v(0.192, 0.86, 0.05), 0.0135 * k, 0.012 * k).bone("hand_l")
+    var hand = palm.add(thumb, 0.012 * k).paint(skin)
+    var arm = shoulder.add(upper, 0.04 * k).add(fore, 0.025 * k).add(hand, 0.018 * k)
+    var thigh = s.capsule(v(0.092, 0.93, 0), v(0.1, 0.5, 0.004), 0.078 * k, 0.056 * k).bone("thigh_l").paint(pants)
+    var calf = s.ellipsoid(v(0.048, 0.1, 0.05), v(0.1, 0.36, -0.012)).bone("shin_l").paint(pants)
+    var shin = s.capsule(v(0.1, 0.5, 0.004), v(0.1, 0.1, -0.004), 0.054 * k, 0.04 * k).bone("shin_l").paint(pants).add(calf, 0.05 * k)
+    var shoe = s.box(v(0.095, 0.08, 0.25), 0.035 * k, v(0.1, 0.042, 0.05)).bone("foot_l").paint(shoes)
+    var leg = thigh.add(shin, 0.03 * k).add(shoe, 0.025 * k)
+    var body = torso.add(neck, 0.04 * k).add(head, 0.035 * k)
+    return body.add(arm.symmetric(), 0.035 * k).add(leg.symmetric(), 0.05 * k)
+end
+# The eyes, brows, and mouth of humanoid(), set onto the face of `body`: small, so meshed
+# on their own in finer detail.
+private function humanoid_face(double k, Color skin, Shape body) returns Shape
+    var s = sculpt
+    var v = function(double x, double y, double z) => vector3(x, y, z) * k
+    var back = <vector3 0 0 -1>
+    var eye_at = (body.hit(v(0.036, 1.716, 0.4), back) otherwise v(0.036, 1.716, 0.11)) - v(0, 0, 0.003)
+    var brow_in = (body.hit(v(0.022, 1.744, 0.4), back) otherwise v(0.022, 1.744, 0.11)) - v(0, 0, 0.002)
+    var brow_out = (body.hit(v(0.056, 1.741, 0.4), back) otherwise v(0.056, 1.741, 0.1)) - v(0, 0, 0.002)
+    var mouth_at = (body.hit(v(0, 1.652, 0.4), back) otherwise v(0, 1.652, 0.115)) - v(0, 0, 0.002)
+    var eyes = s.ellipsoid(v(0.0135, 0.0175, 0.008), eye_at).mirror().paint(Color(30, 26, 30))
+    var brows = s.capsule(brow_in, brow_out, 0.0048 * k).mirror().paint(skin.brightness(0.5))
+    var mouth = s.capsule(mouth_at - v(0.02, 0, -0.003), mouth_at + v(0.02, 0, 0.003), 0.0038 * k).paint(skin.brightness(0.6))
+    return eyes.add(brows).add(mouth).bone("head")
+end
+private function humanoid_hair(double k, Color hair) returns Shape
+    var s = sculpt
+    var v = function(double x, double y, double z) => vector3(x, y, z) * k
+    var cap = s.ellipsoid(v(0.106, 0.1, 0.118), v(0, 1.755, 0.0))
+    var back = s.ellipsoid(v(0.1, 0.085, 0.07), v(0, 1.69, -0.05))
+    var face = s.box(v(0.3, 0.16, 0.2), 0.03 * k, v(0, 1.665, 0.13))
+    var fringe = s.ellipsoid(v(0.09, 0.03, 0.04)).turn(<vector3 0 0 -8>).move(v(0.01, 1.79, 0.095))
+    return cap.add(back, 0.04 * k).cut(face, 0.03 * k).add(fringe, 0.02 * k).displace(0.004 * k, 0.03 * k, "ridged").bone("head").paint(hair)
 end
 
 private function key_rows(Clip clip, string bone, double[][] rows, int kind = TRACK_TURN,

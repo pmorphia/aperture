@@ -1,0 +1,396 @@
+# Sculpting and what goes with it: shapes and their distances, blends, carving, mirrors,
+# bounds, painting, meshing, noise, procedural surfaces with triplanar mapping, skinned
+# bodies on rigs, the sculpted humanoid, procedural walking (Gait), follow-through in clips,
+# and turntable pictures.
+import "../aperture.fw" as ap
+import fs
+import math
+import testing
+
+private function near(double a, double b, double tolerance = 0.001) returns bool
+    return math.abs(a - b) <= tolerance
+end
+private function flat_distance(vector3 a, vector3 b) returns double
+    return vector3(a.x - b.x, 0, a.z - b.z).length()
+end
+
+ap.Canvas? stage = null
+
+function setup_all
+    ap.open("aperture sculpt tests", 320, 200, ap.HIDDEN + ap.NO_VSYNC)
+    stage = ap.Canvas(200, 120)
+end
+function teardown_all
+    stage = null
+    ap.close()
+end
+function setup
+    ap.frame()
+    var canvas = stage
+    if canvas != null do
+        ap.draw_to(canvas)
+    end
+    ap.clear(ap.BLACK)
+    ap.shadows(false)
+    ap.ambient(ap.Color(90, 90, 90))
+    ap.sun(<vector3 -0.4 -1 -0.6>, ap.Color(204, 204, 204))
+end
+
+function test_solids_measure_their_distance
+    var s = ap.sculpt
+    testing.assert(near(s.sphere(1).distance(<vector3 3 0 0>), 2))
+    testing.assert(near(s.sphere(1).distance(vector3()), -1))
+    testing.assert(near(s.sphere(0.5, <vector3 0 2 0>).distance(<vector3 0 2 0.5>), 0))
+    var box = s.box(<vector3 2 4 6>)
+    testing.assert(near(box.distance(<vector3 0 3 0>), 1))
+    testing.assert(near(box.distance(<vector3 2 0 0>), 1))
+    testing.assert(near(box.distance(vector3()), -1))
+    # rounding keeps the faces where they were and pulls the corners in
+    testing.assert(near(s.box(<vector3 2 2 2>, 0.5).distance(<vector3 0 2 0>), 1))
+    testing.assert(s.box(<vector3 2 2 2>, 0.5).distance(<vector3 1 1 1>) > 0.1)
+    var rod = s.capsule(<vector3 0 0 0>, <vector3 0 2 0>, 0.5)
+    testing.assert(near(rod.distance(<vector3 1 1 0>), 0.5))
+    testing.assert(near(rod.distance(<vector3 0 3 0>), 0.5))
+    var tapered = s.capsule(<vector3 0 0 0>, <vector3 0 2 0>, 0.5, 0.1)
+    testing.assert(tapered.distance(<vector3 0.4 1.9 0>) > tapered.distance(<vector3 0.4 0.1 0>))
+    testing.assert(near(s.torus(1, 0.25).distance(<vector3 1 0 0>), -0.25))
+    testing.assert(near(s.cylinder(1, 2).distance(<vector3 0 2 0>), 1))
+    testing.assert(near(s.cylinder(1, 2).distance(<vector3 3 0 0>), 2))
+    testing.assert(near(s.ellipsoid(<vector3 1 2 1>).distance(<vector3 0 2 0>), 0, 0.01))
+    testing.assert(near(s.cone(1, 0, 2).distance(<vector3 0 -1 0>), 0, 0.01))
+    testing.assert(s.cone(1, 0, 2).distance(<vector3 0.9 0.9 0>) > 0)
+    testing.assert(s.empty().distance(vector3()) > 1000)
+end
+
+function test_outlines_lathes_and_tubes
+    var s = ap.sculpt
+    var square = [<vector2 -1 -1>, <vector2 1 -1>, <vector2 1 1>, <vector2 -1 1>]
+    var slab = s.extrude(square, 0.5)
+    testing.assert(near(slab.distance(vector3()), -0.25))
+    testing.assert(near(slab.distance(<vector3 0 0 1>), 0.75))
+    testing.assert(near(slab.distance(<vector3 2 0 0>), 1))
+    # a column: radius 0.5 from y 0 to 2, closed along the axis
+    var column = s.lathe([<vector2 0 0>, <vector2 0.5 0>, <vector2 0.5 2>, <vector2 0 2>])
+    testing.assert(near(column.distance(<vector3 1 1 0>), 0.5))
+    testing.assert(near(column.distance(<vector3 0 1 -1>), 0.5))
+    testing.assert(column.distance(<vector3 0 1 0>) < 0)
+    # with a wall it is a skin along the line: hollow inside
+    var cup = s.lathe([<vector2 0 0>, <vector2 0.5 0>, <vector2 0.5 1>], 0.1)
+    testing.assert(cup.distance(<vector3 0 0.5 0>) > 0.3)
+    testing.assert(cup.distance(<vector3 0.5 0.5 0>) < 0)
+    var tube = s.tube([<vector3 0 0 0>, <vector3 0 1 0>, <vector3 1 1 0>], [0.2, 0.1], 1)
+    testing.assert(near(tube.distance(<vector3 0.5 1 0>), -0.1))
+    testing.assert(near(tube.distance(<vector3 0 0 0.3>), 0.1))
+    var curved = s.tube([<vector3 0 0 0>, <vector3 0 1 0>, <vector3 1 1 0>], [0.1])
+    testing.assert(curved.distance(<vector3 0 1 0>) < 0)
+    testing.expect_error(ValueError, function() => s.extrude([<vector2 0 0>, <vector2 1 0>], 1))
+    testing.expect_error(ValueError, function() => s.tube([], [1.0]))
+end
+
+function test_joining_carving_and_blending
+    var s = ap.sculpt
+    var a = s.sphere(1, <vector3 -0.9 0 0>)
+    var b = s.sphere(1, <vector3 0.9 0 0>)
+    var joined = a.add(b)
+    testing.assert(near(joined.distance(<vector3 -2.9 0 0>), 1))
+    testing.assert(near(joined.distance(<vector3 2.9 0 0>), 1))
+    # a smooth join fills in the crease between them
+    var crease = <vector3 0 0.45 0>
+    testing.assert(a.add(b, 0.5).distance(crease) < joined.distance(crease) - 0.05)
+    var holed = s.box(<vector3 2 2 2>).cut(s.cylinder(0.5, 4))
+    testing.assert(holed.distance(vector3()) > 0)
+    testing.assert(holed.distance(<vector3 0.8 0 0>) < 0)
+    var lens = a.overlap(b)
+    testing.assert(lens.distance(vector3()) < 0)
+    testing.assert(lens.distance(<vector3 -1.5 0 0>) > 0)
+    var many = s.join([s.sphere(0.2, <vector3 0 0 0>), s.sphere(0.2, <vector3 1 0 0>),
+        s.sphere(0.2, <vector3 2 0 0>), s.sphere(0.2, <vector3 3 0 0>), s.sphere(0.2, <vector3 4 0 0>)])
+    for x in 0..<5 do
+        testing.assert(near(many.distance(vector3(double(x), 0, 0)), -0.2))
+    end
+end
+
+function test_moving_turning_mirroring_and_more
+    var s = ap.sculpt
+    var bar = s.box(<vector3 2 0.2 0.2>)
+    testing.assert(bar.turn(<vector3 0 0 90>).distance(<vector3 0 0.9 0>) < 0)
+    testing.assert(bar.turn(<vector3 0 0 90>).distance(<vector3 0.9 0 0>) > 0)
+    testing.assert(bar.turn(<vector3 0 90 0>).distance(<vector3 0 0 0.9>) < 0)
+    testing.assert(near(s.sphere(1).scale(2).distance(<vector3 3 0 0>), 1))
+    testing.assert(near(s.sphere(1).move(<vector3 0 5 0>).distance(<vector3 0 5 0>), -1))
+    var ear = s.sphere(0.3, <vector3 1 0 0>)
+    testing.assert(ear.mirror().distance(<vector3 -1 0 0>) < 0)
+    testing.assert(ear.symmetric().distance(<vector3 -1 0 0>) < 0)
+    testing.assert(ear.symmetric().distance(<vector3 1 0 0>) < 0)
+    testing.assert(near(s.sphere(1).grow(0.5).distance(<vector3 2 0 0>), 0.5))
+    var shell = s.sphere(1).hollow(0.2)
+    testing.assert(shell.distance(vector3()) > 0.8)
+    testing.assert(shell.distance(<vector3 1 0 0>) < 0)
+    # noise moves the surface no more than its amount
+    var rough = s.sphere(1).displace(0.1, 0.3)
+    for p in [<vector3 1.2 0 0>, <vector3 0 1.2 0>, <vector3 0 0 -1.2>] do
+        testing.assert(rough.distance(p) > 0.05)
+    end
+    testing.assert(rough.distance(<vector3 0.85 0 0>) < 0)
+    # a quarter turn a unit up: across z at the bottom, across x at the top
+    var twisted = s.box(<vector3 0.2 2 1>).twist(90)
+    testing.assert(twisted.distance(<vector3 0 0 0.4>) < 0)
+    testing.assert(twisted.distance(<vector3 0.4 0.9 0>) < 0)
+    testing.assert(twisted.distance(<vector3 0 0.9 0.4>) > 0)
+    testing.assert(s.box(<vector3 2 0.2 0.2>).bend(30).distance(vector3()) < 0)
+    testing.expect_error(ValueError, function() => s.sphere(1).displace(0.1, 0.3, "spiky"))
+end
+
+function test_bounds_and_hits
+    var s = ap.sculpt
+    var shape = s.box(<vector3 2 2 2>).move(<vector3 5 0 0>).add(s.sphere(1, <vector3 0 3 0>))
+    var low = shape.low()
+    var high = shape.high()
+    testing.assert(low.x <= -1 + 1e-6 and low.y <= -1 + 1e-6 and high.x >= 6 - 1e-6 and high.y >= 4 - 1e-6)
+    var turned = s.box(<vector3 2 0.2 0.2>).turn(<vector3 0 0 90>)
+    testing.assert(turned.high().y >= 0.99 and turned.high().x < 0.2)
+    var hit = s.sphere(1).hit(<vector3 0 0 5>, <vector3 0 0 -1>)
+    testing.assert(hit != null)
+    if hit != null do
+        testing.assert(near(hit.z, 1, 0.001))
+    end
+    testing.assert(s.sphere(1).hit(<vector3 0 3 5>, <vector3 0 0 -1>) == null)
+    testing.expect_error(ValueError, function() => s.empty().low())
+end
+
+function test_paint_patterns_and_fades
+    var s = ap.sculpt
+    var red = s.sphere(1, <vector3 -1 0 0>).paint(ap.RED)
+    var blue = s.sphere(1, <vector3 1 0 0>).paint(ap.BLUE)
+    testing.assert_equal(red.add(blue).color_at(<vector3 -2 0 0>), ap.RED)
+    testing.assert_equal(red.add(blue).color_at(<vector3 2 0 0>), ap.BLUE)
+    # a smooth join blends the colors at the seam
+    var seam = red.add(blue, 1).color_at(<vector3 0 1 0>)
+    testing.assert(seam.r > 60 and seam.b > 60)
+    # inner paint wins over outer paint
+    testing.assert_equal(red.add(blue).paint(ap.GREEN).color_at(<vector3 2 0 0>), ap.BLUE)
+    var faded = s.box(<vector3 1 2 1>).paint(ap.WHITE).fade(ap.BLACK, 0.5, -0.5)
+    testing.assert_equal(faded.color_at(<vector3 0 1 0>), ap.WHITE)
+    testing.assert_equal(faded.color_at(<vector3 0 -1 0>), ap.BLACK)
+    var spotted = s.sphere(1).paint(ap.WHITE).pattern(ap.BLACK, "spots", 0.2, 1.0)
+    var dark = 0
+    for i in 0..<40 do
+        var a = double(i) * 0.7
+        var c = spotted.color_at(vector3(math.cos(a), math.sin(a * 1.3) * 0.5, math.sin(a)))
+        if c.r < 128 do
+            dark += 1
+        end
+    end
+    testing.assert(dark > 0 and dark < 40)
+    testing.expect_error(ValueError, function() => s.sphere(1).pattern(ap.RED, "plaid"))
+    testing.expect_error(ValueError, function() => s.sphere(1).fade(ap.RED, 0, 1, "w"))
+end
+
+function test_meshing
+    var s = ap.sculpt
+    var ball = s.sphere(1).mesh(40, 0)
+    testing.assert(ball.triangles() > 1000)
+    testing.assert(near(ball.radius(), 1, 0.03))
+    # finer detail, more triangles
+    testing.assert(s.sphere(1).mesh(80, 0).triangles() > ball.triangles() * 3)
+    var figure = s.sphere(0.5).add(s.capsule(<vector3 0 0 0>, <vector3 0 -1.5 0>, 0.2), 0.2).paint(ap.RED)
+    var mesh = figure.mesh(60)
+    testing.assert(mesh.triangles() > 500)
+    # drawn, it shows its painted color
+    ap.clear(ap.BLACK)
+    ap.lighting(false)
+    ap.begin_3d(ap.Camera3D(<vector3 0 0 5>, vector3()))
+    ap.draw(mesh, vector3())
+    ap.end_3d()
+    ap.lighting(true)
+    var pixel = ap.read_pixel(100, 60)
+    testing.assert(pixel // 16777216 > 150 and pixel // 65536 % 256 < 60)
+    testing.expect_error(ValueError, function() => s.empty().mesh())
+end
+
+function test_noise
+    var a = ap.noise(<vector3 1.3 2.7 0.4>)
+    testing.assert(a == ap.noise(<vector3 1.3 2.7 0.4>))
+    testing.assert(a != ap.noise(<vector3 1.3 2.7 0.4>, 5))
+    var low = 10.0
+    var high = -10.0
+    for i in 0..<200 do
+        var p = vector3(double(i) * 0.37, double(i) * 0.11, double(i % 7) * 0.5)
+        for v in [ap.noise(p), ap.fbm(p)] do
+            low = math.min(low, v)
+            high = math.max(high, v)
+        end
+        var c = ap.cells(p)
+        testing.assert(c >= 0 and c < 1.8)
+    end
+    testing.assert(low >= -1 and high <= 1 and high - low > 0.5)
+    # gradual: nearby points are close
+    testing.assert(math.abs(ap.noise(<vector3 0.5 0.5 0.5>) - ap.noise(<vector3 0.51 0.5 0.5>)) < 0.05)
+end
+
+function test_surfaces
+    for kind in ["stone", "wood", "metal", "rust", "fabric", "leather", "skin", "scales", "bark",
+            "brick", "tiles", "ground", "plaster", "marble", "sand", "plastic", "fur"] do
+        var m = ap.surface(kind, null, null, null, -1, -1, -1, 1, 64)
+        testing.assert(m.id > 0)
+    end
+    testing.expect_error(ValueError, function() => ap.surface("cheese"))
+    # a triplanar material covers a mesh without texture coordinates
+    var brick = ap.surface("brick", null, null, null, 2, -1, -1, 1, 64)
+    var block = ap.sculpt.box(<vector3 2 2 2>, 0.1).mesh(30, 0)
+    ap.clear(ap.BLACK)
+    ap.begin_3d(ap.Camera3D(<vector3 0 0 5>, vector3()))
+    ap.draw_material(block, brick, vector3())
+    ap.end_3d()
+    int[] seen = []
+    for x in [88, 94, 100, 106, 112] do
+        var p = ap.read_pixel(double(x), 60)
+        testing.assert(p // 256 % 16777216 != 0)
+        if seen.index_of(p) < 0 do
+            seen.push(p)
+        end
+    end
+    testing.assert(seen.length > 1)
+end
+
+function test_skinned_bodies_bend_with_bones
+    var rig = ap.Rig()
+    rig.bone("root", "", vector3())
+    rig.bone("upper", "root", <vector3 0 1 0>)
+    rig.find("upper").tip = <vector3 0 1 0>
+    var s = ap.sculpt
+    var low = s.capsule(<vector3 0 0 0>, <vector3 0 1 0>, 0.15).bone("root")
+    var high = s.capsule(<vector3 0 1 0>, <vector3 0 2 0>, 0.15).bone("upper")
+    var mesh = rig.skin(low.add(high, 0.05), ap.Material(ap.RED, 0, 0.5), 60)
+    testing.assert(mesh.triangles() > 200)
+    testing.assert_equal(rig.skins.length, 1)
+    # bent ninety degrees toward +x at the middle, the top half shows to the right
+    ap.clear(ap.BLACK)
+    ap.lighting(false)
+    var camera = ap.Camera3D(<vector3 0 1 6>, <vector3 0 1 0>)
+    rig.turn("upper", <vector3 0 0 -90>)
+    ap.begin_3d(camera)
+    rig.draw()
+    ap.end_3d()
+    var right = ap.project(<vector3 0.6 1 0>)
+    var above = ap.project(<vector3 0 1.6 0>)
+    testing.assert(ap.read_pixel(right.x, right.y) // 16777216 > 100)
+    testing.assert(ap.read_pixel(above.x, above.y) // 16777216 < 30)
+    ap.lighting(true)
+    # a shape without tags follows the nearest bones
+    var plain = ap.Rig()
+    plain.bone("a", "", vector3())
+    plain.bone("b", "a", <vector3 0 1 0>)
+    plain.skin(s.capsule(<vector3 0 0 0>, <vector3 0 2 0>, 0.1), null, 40)
+    testing.assert_equal(plain.skins.length, 1)
+    testing.expect_error(ValueError, function() => plain.skin(s.sphere(0.2).bone("tail"), null, 20))
+    # symmetric() swaps the sides of bones
+    var pair = ap.Rig()
+    pair.bone("body", "", vector3())
+    pair.bone("arm_l", "body", <vector3 1 0 0>)
+    pair.bone("arm_r", "body", <vector3 -1 0 0>)
+    pair.skin(s.sphere(0.3, <vector3 1 0 0>).bone("arm_l").symmetric().add(s.sphere(0.6).bone("body")), null, 40)
+    double[] program = []
+    s.sphere(0.3).bone("arm_l").symmetric().write(program, {"arm_l": 4, "arm_r": 7}, false)
+    testing.assert(program.index_of(4.0) >= 0 and program.index_of(7.0) >= 0)
+end
+
+function test_sculpted_humanoid
+    var hero = ap.humanoid()
+    string[] names = []
+    for k in hero.skins do
+        names.push(k.name)
+    end
+    testing.assert(names.index_of("body") >= 0 and names.index_of("hair") >= 0 and names.index_of("face") >= 0)
+    testing.assert_equal(hero.parts.length, 0)
+    hero.remove_parts("hair")
+    testing.assert_equal(hero.skins.length, 2)
+    var blocky = ap.humanoid(1.8, ap.Color(232, 182, 148), ap.Color(60, 96, 170), ap.Color(58, 54, 66),
+        ap.Color(84, 56, 40), ap.Color(70, 44, 30), false)
+    testing.assert(blocky.parts.length > 10 and blocky.skins.length == 0)
+    # bones added after skinning draw alongside
+    hero.bone("tail_1", "head", <vector3 0 0.2 -0.1>)
+    hero.part("tail_1", ap.limb(0.1), null)
+    ap.begin_3d(ap.Camera3D(<vector3 0 1 4>, <vector3 0 1 0>))
+    hero.draw()
+    ap.end_3d()
+end
+
+function test_gait_plants_feet_and_alternates
+    var rig = ap.humanoid(1.8, ap.Color(232, 182, 148), ap.Color(60, 96, 170), ap.Color(58, 54, 66),
+        ap.Color(84, 56, 40), ap.Color(70, 44, 30), false)
+    var gait = ap.Gait(rig, "hips")
+    gait.leg("thigh_l", "shin_l", "foot_l", 0)
+    gait.leg("thigh_r", "shin_r", "foot_r", 1)
+    gait.arm("upper_arm_l", "foot_r")
+    testing.expect_error(ValueError, function() => gait.arm("upper_arm_r", "hoof"))
+    var position = vector3()
+    var velocity = <vector3 0 0 1.4>
+    var dt = 1.0 / 60
+    string[] order = []
+    var still = 0
+    var counted = 0
+    var last_l = vector3()
+    for frame in 0..<240 do
+        position = position + velocity * dt
+        rig.place(position, 0)
+        rig.rest()
+        gait.update(velocity, dt)
+        for foot in gait.stepped() do
+            order.push(foot)
+        end
+        var l = rig.position("foot_l")
+        # most of the time the left foot stands where it landed, not sliding along
+        if frame > 30 do
+            counted += 1
+            if flat_distance(l, last_l) < 0.002 do
+                still += 1
+                testing.assert(l.y < 0.14)
+            end
+        end
+        last_l = l
+    end
+    testing.assert(order.length >= 6)
+    for i in 1..<order.length do
+        testing.assert(order[i] != order[i - 1])
+    end
+    testing.assert(still > counted * 4 // 10)
+    # the feet keep up with the body
+    testing.assert(flat_distance(rig.position("foot_l"), position) < 0.8)
+    testing.assert(flat_distance(rig.position("foot_r"), position) < 0.8)
+    # standing still, the feet come back under the body
+    for frame in 0..<120 do
+        rig.place(position, 0)
+        rig.rest()
+        gait.update(vector3(), dt)
+    end
+    testing.assert(not gait.stepping())
+    var hip_l = rig.position("thigh_l")
+    testing.assert(flat_distance(rig.position("foot_l"), hip_l) < 0.12)
+end
+
+function test_overlap_delays_the_chain
+    var clip = ap.Clip("nod", 1.0, true)
+    for bone in ["neck", "head"] do
+        clip.key(bone, 0, vector3())
+        clip.key(bone, 0.5, <vector3 30 0 0>)
+    end
+    clip.overlap(["neck", "head"], 0.1)
+    for t in clip.tracks do
+        if t.bone == "neck" do
+            testing.assert(t.times.index_of(0.5) >= 0)
+        else do
+            testing.assert(t.times.index_of(0.6) >= 0)
+        end
+    end
+end
+
+function test_turntable_saves_a_picture
+    var path = "turntable_test.png"
+    var ball = ap.sculpt.sphere(0.5).mesh(30)
+    ap.turntable(path, function()
+        ap.draw(ball, vector3())
+    end, vector3(), 0.6, 4, 64)
+    testing.assert(fs.exists(path))
+    fs.remove(path)
+end
