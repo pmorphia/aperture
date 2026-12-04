@@ -1,0 +1,5 @@
+import cogwheel
+
+var value = cogwheel.confile("main.cw")
+
+print(value.getById("main").get("name"))

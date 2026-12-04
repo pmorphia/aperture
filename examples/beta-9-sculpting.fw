@@ -5,8 +5,8 @@
 #     and painted colors and patterns, meshed with soft creases and worn edges
 #   - surface(): procedural materials (stone, bark, wood, ground, plaster) wrapped on by
 #     position, so sculpted meshes need no texture coordinates
-#   - Rig.skin(): one smooth body that bends at every joint, on the new sculpted humanoid()
-#     and on a fox built here bone by bone
+#   - Rig.skin(): one smooth body that bends at every joint, on a hero sculpted here over the
+#     bones of humanoid() and on a fox built here bone by bone
 #   - Gait: feet that plant where they land, step in turns (left and right; diagonal pairs for
 #     four legs), with the body bobbing, sinking, and leaning, and arms swinging
 #   - turntable(): pictures from all around, for checking a model without playing
@@ -89,8 +89,139 @@ var frame = s.box(<vector3 0.1 1.6 0.1>, 0.02, <vector3 0.68 1.3 0>).mirror().ad
 var roof = s.extrude([<vector2 -0.95 1.95>, <vector2 0.95 1.95>, <vector2 0 2.5>], 1.1, 0.02)
 var well_wood = frame.add(roof, 0.01).paint(ap.hex("#8a6040")).mesh(120, 0.6, 0.6)
 
-# --- The hero: the sculpted humanoid, walked by a Gait ---------------------------------------
-var hero = ap.humanoid(1.75, ap.hex("#e9b894"), ap.hex("#5a7f3c"), ap.hex("#4a4038"), ap.hex("#6a4630"),
+# --- The hero: sculpted here on the bones of humanoid(), walked by a Gait ----------------------
+# The bones are humanoid()'s, so humanoid_moves() and the Gait drive it as they would the stock
+# one; the body is sculpted part by part: a tunic with a collar, rolled sleeves, and a belt with
+# a buckle and pouch; trousers tucked into boots; a face with sockets, lids, lips, and ears;
+# side-swept hair; hands with fingers, meshed finer than the body.
+function person(double height, ap.Color skin, ap.Color shirt, ap.Color pants, ap.Color boots, ap.Color hair) returns ap.Rig
+    var rig = ap.humanoid(height, skin, shirt, pants, boots, hair, false)
+    for name in rig.bone_names() do
+        rig.remove_parts(name)
+    end
+    var k = height / 1.8
+    var s = ap.sculpt
+    var v = function(double x, double y, double z) => vector3(x, y, z) * k
+    var leather = ap.hex("#3b2a1e")
+    var brass = ap.hex("#c8a24a")
+    var sole = boots.brightness(0.45)
+    var lip = skin.lerp(ap.hex("#a8453e"), 0.5)
+
+    # the torso: pelvis, belly, ribs, and the slope of the shoulders, under a tunic
+    var pelvis = s.ellipsoid(v(0.145, 0.11, 0.108), v(0, 0.95, -0.005)).bone("hips")
+    var seat = s.ellipsoid(v(0.07, 0.08, 0.06), v(0.065, 0.91, -0.055)).mirror().bone("hips")
+    var hem = s.ellipsoid(v(0.152, 0.12, 0.115), v(0, 0.96, -0.004)).overlap(s.box(v(1, 0.05, 1), 0, v(0, 0.955, 0)), 0.006 * k).bone("hips")
+    var belly = s.ellipsoid(v(0.135, 0.12, 0.096), v(0, 1.09, 0.01)).bone("spine")
+    var ribs = s.ellipsoid(v(0.152, 0.165, 0.105), v(0, 1.28, 0)).bone("chest")
+    var pecs = s.ellipsoid(v(0.07, 0.05, 0.045), v(0.058, 1.33, 0.052)).mirror().bone("chest")
+    var traps = s.capsule(v(0, 1.47, -0.026), v(0.15, 1.438, -0.01), 0.058 * k, 0.044 * k).mirror().bone("chest")
+    var top = belly.add(ribs, 0.08 * k).add(pecs, 0.04 * k).add(traps, 0.06 * k)
+    var torso = pelvis.add(seat, 0.05 * k).paint(pants).add(hem.paint(shirt), 0.01 * k).add(top.paint(shirt), 0.06 * k)
+    var belt = s.ellipsoid(v(0.142, 0.13, 0.11), v(0, 1.0, 0.006)).overlap(s.box(v(1, 0.042, 1), 0, v(0, 1.0, 0)), 0.005 * k)
+    var buckle = s.box(v(0.045, 0.036, 0.02), 0.006 * k, v(0, 1.0, 0.11)).cut(s.box(v(0.026, 0.018, 0.04), 0.003 * k, v(0, 1.0, 0.115)))
+    var pouch = s.box(v(0.05, 0.07, 0.045), 0.014 * k, v(-0.1, 0.95, 0.075)).add(s.box(v(0.054, 0.025, 0.05), 0.008 * k, v(-0.1, 0.98, 0.075)), 0.004 * k)
+    var gear = belt.paint(leather).add(buckle.paint(brass), 0.002 * k).add(pouch.paint(leather), 0.004 * k).bone("hips")
+    var collar = s.torus(0.064 * k, 0.011 * k).turn(<vector3 -14 0 0>).move(v(0, 1.468, -0.014)).bone("chest").paint(shirt)
+
+    # neck and head: skull, jaw and chin, cheekbones, brow, sockets, nose, lips, ears
+    var neck = s.capsule(v(0, 1.42, -0.016), v(0, 1.6, -0.008), 0.062 * k, 0.053 * k).bone("neck")
+    var skull = s.ellipsoid(v(0.098, 0.1, 0.112), v(0, 1.732, -0.012))
+    var jaw = s.ellipsoid(v(0.08, 0.072, 0.083), v(0, 1.657, 0.016))
+    var chin = s.ellipsoid(v(0.032, 0.024, 0.026), v(0, 1.598, 0.068))
+    var cheeks = s.ellipsoid(v(0.03, 0.02, 0.026), v(0.052, 1.692, 0.056)).mirror()
+    var brow = s.ellipsoid(v(0.036, 0.012, 0.02), v(0.034, 1.745, 0.08)).mirror()
+    var face = skull.add(jaw, 0.04 * k).add(chin, 0.025 * k).add(cheeks, 0.02 * k).add(brow, 0.015 * k)
+    # the eyes sit in sockets cut where the face's surface is
+    var eye_front = face.hit(v(0.035, 1.72, 0.4), <vector3 0 0 -1>) otherwise v(0.035, 1.72, 0.095)
+    var eye_at = eye_front - v(0, 0, 0.0165)
+    face = face.cut(s.sphere(0.0175 * k, eye_front + v(0, 0.001, 0.0015)).mirror(), 0.008 * k)
+    var bridge = s.capsule(v(0, 1.732, 0.096), v(0, 1.686, 0.12), 0.0085 * k, 0.0115 * k)
+    var tip = s.sphere(0.0135 * k, v(0, 1.68, 0.117))
+    var wings = s.sphere(0.0095 * k, v(0.0135, 1.676, 0.106)).mirror()
+    var nose = bridge.add(tip, 0.008 * k).add(wings, 0.006 * k)
+    var mouth = face.hit(v(0, 1.641, 0.4), <vector3 0 0 -1>) otherwise v(0, 1.641, 0.098)
+    var upper_lip = s.ellipsoid(v(0.021, 0.0066, 0.0085), mouth + v(0, 0.005, -0.0055))
+    var lower_lip = s.ellipsoid(v(0.018, 0.0078, 0.0085), mouth + v(0, -0.006, -0.0065))
+    var lips = upper_lip.add(lower_lip, 0.003 * k).cut(s.capsule(mouth + v(-0.03, -0.0005, 0.01), mouth + v(0.03, -0.0005, 0.01), 0.0014 * k), 0.0015 * k).paint(lip)
+    var ear = s.ellipsoid(v(0.012, 0.031, 0.021), v(0.096, 1.7, -0.012)).cut(s.ellipsoid(v(0.008, 0.02, 0.013), v(0.104, 1.702, -0.01)), 0.004 * k).mirror()
+    var head = face.add(nose, 0.01 * k).add(ear, 0.01 * k).paint(skin).add(lips, 0.005 * k).bone("head")
+
+    # an arm: deltoid and sleeve rolled above the elbow; the forearm is meshed with the hand
+    var shoulder = s.capsule(v(0.1, 1.43, -0.005), v(0.19, 1.425, 0), 0.054 * k).bone("shoulder_l")
+    var deltoid = s.ellipsoid(v(0.06, 0.076, 0.062), v(0.2, 1.405, 0)).bone("upper_arm_l")
+    var upper = s.capsule(v(0.205, 1.42, 0), v(0.205, 1.2, 0), 0.05 * k, 0.043 * k).bone("upper_arm_l")
+    var cuff = s.cylinder(0.05 * k, 0.04 * k, 0.014 * k, v(0.205, 1.215, 0)).bone("upper_arm_l")
+    var sleeve = shoulder.add(deltoid, 0.04 * k).add(upper, 0.03 * k).paint(shirt).add(cuff.paint(shirt), 0.006 * k)
+    var elbow = s.capsule(v(0.205, 1.19, 0), v(0.205, 1.15, 0), 0.036 * k).bone("upper_arm_l")
+    var forearm = s.capsule(v(0.205, 1.16, 0), v(0.205, 0.93, 0.006), 0.037 * k, 0.026 * k).bone("lower_arm_l")
+    var muscle = s.ellipsoid(v(0.034, 0.07, 0.038), v(0.207, 1.09, 0.006)).bone("lower_arm_l")
+    var lower = elbow.add(forearm, 0.03 * k).add(muscle, 0.03 * k).paint(skin)
+
+    # a leg: thigh, knee, calf, and a boot with a turned-down top and a darker sole
+    var thigh = s.capsule(v(0.085, 0.93, 0), v(0.1, 0.52, 0.006), 0.074 * k, 0.054 * k).bone("thigh_l")
+    var quad = s.ellipsoid(v(0.055, 0.15, 0.06), v(0.094, 0.73, 0.022)).bone("thigh_l")
+    var knee = s.sphere(0.05 * k, v(0.1, 0.5, 0.012)).bone("shin_l")
+    var shin = s.capsule(v(0.1, 0.5, 0.004), v(0.1, 0.14, -0.006), 0.051 * k, 0.04 * k).bone("shin_l")
+    var calf = s.ellipsoid(v(0.05, 0.1, 0.052), v(0.1, 0.37, -0.016)).bone("shin_l")
+    var trousers = thigh.add(quad, 0.06 * k).add(knee, 0.04 * k).add(shin, 0.03 * k).add(calf, 0.05 * k).paint(pants)
+    var shaft = s.cylinder(0.054 * k, 0.2 * k, 0.02 * k, v(0.1, 0.2, -0.004)).bone("shin_l")
+    var fold = s.cylinder(0.062 * k, 0.045 * k, 0.018 * k, v(0.1, 0.29, -0.004)).bone("shin_l")
+    var foot = s.box(v(0.095, 0.08, 0.2), 0.035 * k, v(0.1, 0.07, 0.03)).bone("foot_l")
+    var toe = s.ellipsoid(v(0.05, 0.042, 0.065), v(0.1, 0.05, 0.12)).bone("foot_l")
+    var tread = s.box(v(0.104, 0.024, 0.27), 0.009 * k, v(0.1, 0.012, 0.05)).bone("foot_l")
+    var boot = shaft.add(fold, 0.008 * k).add(foot, 0.04 * k).add(toe, 0.03 * k).paint(boots).add(tread.paint(sole), 0.006 * k)
+    var leg = trousers.add(boot, 0.015 * k)
+
+    var body = torso.add(gear, 0.004 * k).add(collar, 0.008 * k).add(neck.paint(skin), 0.025 * k).add(head, 0.035 * k)
+    body = body.add(sleeve.symmetric(), 0.01 * k).add(leg.symmetric(), 0.03 * k)
+    rig.skin(body, ap.Material(ap.WHITE, 0, 0.66), 170, 0.04 * k, 0.55, 0.15, ap.Color(235, 225, 205), ap.WHITE, "body")
+
+    # forearms and hands, meshed finer and together so the wrist bends smoothly: a palm, four
+    # fingers curling in, a thumb
+    var palm = s.box(v(0.026, 0.07, 0.062), 0.012 * k, v(0.205, 0.878, 0.008))
+    var fingers = s.empty()
+    double[] zs = [0.024, 0.008, -0.008, -0.022]
+    double[] lengths = [0.058, 0.065, 0.061, 0.05]
+    for i in 0..<4 do
+        var z = zs[i] + 0.008
+        var reach = lengths[i]
+        var points = [v(0.206, 0.848, z), v(0.205, 0.848 - reach * 0.5, z), v(0.196, 0.848 - reach * 0.85, z - 0.002),
+            v(0.186, 0.848 - reach, z - 0.003)]
+        fingers = fingers.add(s.tube(points, [0.0092 * k, 0.0086 * k, 0.0078 * k, 0.007 * k], 3), 0.005 * k)
+    end
+    var thumb = s.tube([v(0.198, 0.895, 0.028), v(0.192, 0.867, 0.042), v(0.186, 0.845, 0.044)], [0.012 * k, 0.0105 * k, 0.0088 * k], 3)
+    var hand = palm.add(fingers, 0.01 * k).add(thumb, 0.012 * k).bone("hand_l").paint(skin)
+    rig.skin(lower.add(hand, 0.012 * k).symmetric(), ap.Material(ap.WHITE, 0, 0.66), 170, 0.035 * k, 0.5, 0.0, ap.Color(235, 225, 205), ap.WHITE, "hands")
+
+    # eyes (whites, irises, upper lids), brows, and hair
+    var eyeball = s.sphere(0.0125 * k, eye_at).paint(ap.hex("#f1ece4"))
+    var iris = s.sphere(0.0068 * k, eye_at + v(0, 0, 0.0082)).paint(ap.hex("#5a3e26"))
+    var pupil = s.sphere(0.0036 * k, eye_at + v(0, 0, 0.0115)).paint(ap.Color(16, 12, 12))
+    var lid = s.sphere(0.0143 * k, eye_at).overlap(s.box(v(0.05, 0.03, 0.05), 0, eye_at + v(0, 0.0198, 0)), 0.0015 * k)
+    var lower_lid = s.sphere(0.0138 * k, eye_at).overlap(s.box(v(0.05, 0.03, 0.05), 0, eye_at - v(0, 0.0228, 0)), 0.0015 * k)
+    var eyes = eyeball.add(iris).add(pupil).add(lid.add(lower_lid).paint(skin)).mirror()
+    var back = <vector3 0 0 -1>
+    var brow_in = (head.hit(v(0.015, 1.744, 0.4), back) otherwise v(0.015, 1.744, 0.1)) - v(0, 0, 0.003)
+    var brow_top = (head.hit(v(0.036, 1.749, 0.4), back) otherwise v(0.036, 1.749, 0.1)) - v(0, 0, 0.003)
+    var brow_out = (head.hit(v(0.058, 1.744, 0.4), back) otherwise v(0.058, 1.744, 0.09)) - v(0, 0, 0.003)
+    var brows = s.tube([brow_in, brow_top, brow_out], [0.0048 * k, 0.0042 * k, 0.0028 * k], 3).mirror().paint(hair.brightness(1.15))
+    rig.skin(eyes.add(brows).bone("head"), ap.Material(ap.WHITE, 0, 0.4), 110, 0.05 * k, 0.0, 0.0, ap.Color(235, 225, 205), ap.WHITE, "face")
+
+    # hair: a cap over the skull, cut back from the face and ears, with a side-swept fringe
+    var cap = s.ellipsoid(v(0.106, 0.108, 0.12), v(0, 1.745, -0.014))
+    var nape = s.ellipsoid(v(0.094, 0.06, 0.07), v(0, 1.67, -0.056))
+    var cut_face = s.box(v(0.3, 0.19, 0.2), 0.03 * k, v(0, 1.67, 0.14))
+    var cut_ears = s.sphere(0.035 * k, v(0.105, 1.69, 0.0)).mirror()
+    var mop = cap.add(nape, 0.04 * k).cut(cut_face, 0.02 * k).cut(cut_ears, 0.015 * k)
+    var fringe = s.tube([v(0.035, 1.835, 0.02), v(-0.01, 1.82, 0.085), v(-0.068, 1.78, 0.095)], [0.03 * k, 0.026 * k, 0.01 * k], 4)
+    var lock = s.tube([v(0.04, 1.835, 0.0), v(0.072, 1.81, 0.065), v(0.09, 1.775, 0.07)], [0.026 * k, 0.02 * k, 0.008 * k], 4)
+    var hairdo = mop.add(fringe, 0.025 * k).add(lock, 0.025 * k)
+    hairdo = hairdo.displace(0.0035 * k, 0.03 * k, "smooth", 5).displace(0.0012 * k, 0.008 * k, "ridged", 9).paint(hair).pattern(hair.brightness(1.4), "stripes", 0.01, 0.4, 0.004)
+    rig.skin(hairdo.bone("head"), ap.Material(ap.WHITE, 0, 0.72), 120, 0.05 * k, 0.5, 0.0, ap.Color(235, 225, 205), ap.WHITE, "hair")
+    return rig
+end
+
+var hero = person(1.75, ap.hex("#e9b894"), ap.hex("#5a7f3c"), ap.hex("#4a4038"), ap.hex("#6a4630"),
     ap.hex("#2e2420"))
 var moves = ap.humanoid_moves()
 var hero_gait = ap.Gait(hero, "hips")
