@@ -211,6 +211,11 @@ const int HIDDEN = 8
 # Smooth edges (4x multisampling).
 const int MSAA = 16
 const int BORDERLESS = 32
+# A window the desktop shows through wherever what is drawn is not opaque: clear(TRANSPARENT)
+# and draw. Combine with BORDERLESS for overlays and desktop toys; input_areas says which
+# parts take the mouse. Needs a compositing desktop (every Wayland desktop; X11 with a
+# compositor).
+const int SEE_THROUGH = 64
 
 private double collector_budget = 0.001
 private double tick_accumulator = 0
@@ -463,6 +468,43 @@ function is_fullscreen() returns bool
 end
 function show_cursor(bool on)
     nat.ap_show_cursor(on)
+end
+# --- See-through windows and window placement ---
+
+# Only these parts of a SEE_THROUGH window take the mouse; clicks anywhere else reach whatever
+# is behind the window. Call it whenever they change (every frame is fine: the window is only
+# reshaped when they differ). Returns false when the system cannot do it, and then the whole
+# window takes the mouse.
+function input_areas(Rect[] areas) returns bool
+    nat.ap_input_begin()
+    for area in areas do
+        nat.ap_input_add(area.x, area.y, area.w, area.h)
+    end
+    return nat.ap_input_apply()
+end
+# The whole window takes the mouse again.
+function input_everywhere()
+    nat.ap_input_everywhere()
+end
+function is_see_through() returns bool
+    return nat.ap_see_through()
+end
+# The part of the screen windows may use, without panels and docks. Works before open(), to
+# size a window to the desktop.
+function desktop_area() returns Rect
+    return Rect(nat.ap_desktop_area(0), nat.ap_desktop_area(1), nat.ap_desktop_area(2),
+        nat.ap_desktop_area(3))
+end
+# Moves the window on the desktop. Wayland desktops place windows themselves and ignore it.
+function move_window(int x, int y)
+    nat.ap_move_window(x, y)
+end
+function window_position() returns vector2
+    return vector2(nat.ap_window_position(0), nat.ap_window_position(1))
+end
+# Keeps the window above other windows.
+function keep_on_top(bool on)
+    nat.ap_keep_on_top(on)
 end
 # Hides the cursor and reports unbounded motion (mouse_delta), for first-person cameras.
 function capture_mouse(bool on)

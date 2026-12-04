@@ -25,7 +25,7 @@ function load_font(string path, double size = 32) returns aperture.Font
             font.glyph(code,
                 aperture.Rect(nat.ttf_glyph(baked, code, 0), nat.ttf_glyph(baked, code, 1),
                 nat.ttf_glyph(baked, code, 2), nat.ttf_glyph(baked, code, 3)),
-                aperture.Vec2(nat.ttf_glyph(baked, code, 4), nat.ttf_glyph(baked, code, 5)),
+                vector2(nat.ttf_glyph(baked, code, 4), nat.ttf_glyph(baked, code, 5)),
                 nat.ttf_glyph(baked, code, 6))
         end
     end

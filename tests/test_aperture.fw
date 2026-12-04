@@ -503,6 +503,15 @@ function test_window
     testing.assert(not ap.is_fullscreen())
     testing.expect_error(NativeError, function() => ap.open("second", 10, 10))
 
+    # Placement, and input areas, which need a see-through window.
+    var desktop = ap.desktop_area()
+    testing.assert(desktop.w > 0 and desktop.h > 0)
+    ap.window_position()
+    ap.keep_on_top(false)
+    testing.assert(not ap.is_see_through())
+    testing.expect_error(NativeError, function() => ap.input_areas([ap.Rect(0, 0, 10, 10)]))
+    ap.input_everywhere()
+
     # A virtual size is letterboxed into the window: 160x100 fits 320x200 exactly.
     ap.draw_to_window()
     ap.virtual_size(160, 100)

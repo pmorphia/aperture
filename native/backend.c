@@ -1604,7 +1604,8 @@ static void cloths_close(void);
 static void vfx_close(void);
 
 /* flags: 1 resizable, 2 fullscreen, 4 no vsync, 8 hidden (for tests and tools), 16 4x
-   multisampling, 32 borderless. */
+   multisampling, 32 borderless, 64 see-through (what is drawn with alpha shows the desktop
+   behind). */
 void ap_open(const char *title, long width, long height, long flags) {
     if (A.open) {
         fail("a window is already open");
@@ -1623,6 +1624,7 @@ void ap_open(const char *title, long width, long height, long flags) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, flags & 64 ? 8 : 0);
     if (flags & 16) {
         SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
         SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 4);
@@ -1636,6 +1638,8 @@ void ap_open(const char *title, long width, long height, long flags) {
         window_flags |= SDL_WINDOW_HIDDEN;
     if (flags & 32)
         window_flags |= SDL_WINDOW_BORDERLESS;
+    if (flags & 64)
+        window_flags |= SDL_WINDOW_TRANSPARENT;
     SDL_Window *window = SDL_CreateWindow(title, (int)width, (int)height, window_flags);
     if (!window) {
         fail("cannot create the window: %s", SDL_GetError());
@@ -2043,6 +2047,103 @@ void ap_show_cursor(bool on) {
     else
         SDL_HideCursor();
 }
+/* --- See-through windows ------------------------------------------------------------------- */
+
+/* The parts of a see-through window that take the mouse; clicks elsewhere go to whatever is
+   behind it. Areas are gathered with ap_input_add between ap_input_begin and ap_input_apply,
+   and the window's shape is only rebuilt when they (or the window's size) change, because
+   setting a shape is slow. */
+#define AP_MAX_INPUT_AREAS 64
+static struct {
+    int pending[AP_MAX_INPUT_AREAS][4], pending_count;
+    int applied[AP_MAX_INPUT_AREAS][4], applied_count;
+    int width, height;
+    bool shaped;
+    SDL_Window *window;
+} input_shape;
+
+void ap_input_begin(void) {
+    input_shape.pending_count = 0;
+}
+void ap_input_add(double x, double y, double w, double h) {
+    if (input_shape.pending_count >= AP_MAX_INPUT_AREAS) {
+        fail("at most %d input areas", AP_MAX_INPUT_AREAS);
+        return;
+    }
+    int *r = input_shape.pending[input_shape.pending_count++];
+    r[0] = (int)floor(x), r[1] = (int)floor(y);
+    r[2] = (int)ceil(x + w) - r[0], r[3] = (int)ceil(y + h) - r[1];
+}
+/* False when the system cannot shape the window (then every part takes the mouse). */
+bool ap_input_apply(void) {
+    if (!ready())
+        return false;
+    if (!(SDL_GetWindowFlags(A.window) & SDL_WINDOW_TRANSPARENT)) {
+        fail("input areas need a see-through window: open it with SEE_THROUGH");
+        return false;
+    }
+    if (input_shape.shaped && input_shape.window == A.window &&
+        input_shape.width == A.width && input_shape.height == A.height &&
+        input_shape.applied_count == input_shape.pending_count &&
+        memcmp(input_shape.applied, input_shape.pending,
+               sizeof(int) * 4 * (size_t)input_shape.pending_count) == 0)
+        return true;
+    SDL_Surface *shape = SDL_CreateSurface(A.width, A.height, SDL_PIXELFORMAT_ARGB8888);
+    if (!shape)
+        return false;
+    SDL_FillSurfaceRect(shape, NULL, 0);
+    for (int i = 0; i < input_shape.pending_count; i++) {
+        int *r = input_shape.pending[i];
+        SDL_Rect area = {r[0], r[1], r[2], r[3]};
+        SDL_FillSurfaceRect(shape, &area, 0xffffffffu);
+    }
+    bool ok = SDL_SetWindowShape(A.window, shape);
+    SDL_DestroySurface(shape);
+    memcpy(input_shape.applied, input_shape.pending,
+           sizeof(int) * 4 * (size_t)input_shape.pending_count);
+    input_shape.applied_count = input_shape.pending_count;
+    input_shape.width = A.width, input_shape.height = A.height;
+    input_shape.window = A.window;
+    input_shape.shaped = ok;
+    return ok;
+}
+void ap_input_everywhere(void) {
+    if (ready() && input_shape.shaped && input_shape.window == A.window)
+        SDL_SetWindowShape(A.window, NULL);
+    input_shape.shaped = false;
+}
+bool ap_see_through(void) {
+    return A.open && (SDL_GetWindowFlags(A.window) & SDL_WINDOW_TRANSPARENT) != 0;
+}
+
+/* The part of the main display that windows may use (without docks and panels), field 0 to
+   3: x, y, width, height. Works before a window is open. */
+double ap_desktop_area(long field) {
+    if (!SDL_WasInit(SDL_INIT_VIDEO) && !SDL_Init(SDL_INIT_VIDEO)) {
+        fail("cannot start the video system: %s", SDL_GetError());
+        return 0;
+    }
+    SDL_Rect area = {0, 0, 0, 0};
+    SDL_DisplayID display = A.open ? SDL_GetDisplayForWindow(A.window) : SDL_GetPrimaryDisplay();
+    if (!SDL_GetDisplayUsableBounds(display, &area))
+        SDL_GetDisplayBounds(display, &area);
+    return field == 0 ? area.x : field == 1 ? area.y : field == 2 ? area.w : area.h;
+}
+void ap_move_window(long x, long y) {
+    if (ready())
+        SDL_SetWindowPosition(A.window, (int)x, (int)y);
+}
+double ap_window_position(long field) {
+    int x = 0, y = 0;
+    if (A.open)
+        SDL_GetWindowPosition(A.window, &x, &y);
+    return field == 0 ? x : y;
+}
+void ap_keep_on_top(bool on) {
+    if (ready())
+        SDL_SetWindowAlwaysOnTop(A.window, on);
+}
+
 /* Captures the mouse for camera control: the cursor is hidden and motion is unbounded. */
 void ap_capture_mouse(bool on) {
     if (ready())

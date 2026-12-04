@@ -58,7 +58,7 @@ calls of it.
 
 | | |
 |---|---|
-| `open(title, width, height, options = 0)` | open the window; options add up: `RESIZABLE`, `FULLSCREEN`, `NO_VSYNC`, `HIDDEN`, `MSAA`, `BORDERLESS` |
+| `open(title, width, height, options = 0)` | open the window; options add up: `RESIZABLE`, `FULLSCREEN`, `NO_VSYNC`, `HIDDEN`, `MSAA`, `BORDERLESS`, `SEE_THROUGH` |
 | `frame()`, `quit()`, `close()` | next frame; ask the loop to end; close and free everything |
 | `delta()`, `time()`, `fps()`, `frame_count()` | seconds for the last frame; seconds since opening; frame rate; frames so far |
 | `target_fps(rate)`, `vsync(on)` | limit the frame rate |
@@ -68,6 +68,33 @@ calls of it.
 | `collector_time(seconds)` | how long each `frame()` may spend collecting garbage cycles (default 1 ms) |
 
 Multiply speeds by `delta()` so the game runs the same at any frame rate.
+
+### See-through windows
+
+`SEE_THROUGH` opens a window the desktop shows through wherever what is drawn is not opaque:
+clear with `TRANSPARENT` and draw. With `BORDERLESS` and the size of `desktop_area()`, it is
+an overlay for desktop toys, pets, and widgets that live on the real desktop, and
+`input_areas(rects)` lets clicks outside the parts you draw fall through to the windows
+behind:
+
+```flywheel
+var desktop = ap.desktop_area()
+ap.open("Pet", int(desktop.w), int(desktop.h), ap.BORDERLESS + ap.SEE_THROUGH)
+ap.keep_on_top(true)
+while ap.frame() do
+    ap.input_areas([pet.bounds()])      # only the pet catches the mouse
+    ap.clear(ap.TRANSPARENT)
+    pet.draw()
+end
+```
+
+| | |
+|---|---|
+| `input_areas(rects)`, `input_everywhere()`, `is_see_through()` | which parts take the mouse (false when the system cannot shape the window) |
+| `desktop_area()` | the usable part of the screen, without panels; works before `open` |
+| `move_window(x, y)`, `window_position()`, `keep_on_top(on)` | placing the window (Wayland desktops place windows themselves) |
+
+It needs a compositing desktop: any Wayland desktop, or X11 with a compositor running.
 
 Run a game with `flywheel --hot game.fw` and edit its code while it plays: `frame()` switches
 to the new functions within a frame of the recompile, keeping the game's state (see
