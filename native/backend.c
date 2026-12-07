@@ -158,6 +158,62 @@ void fw_foreign_fail(const char *message);
 #define AP_GL_DECLARE(result, name, arguments) static result(APIENTRY *gl##name##_) arguments;
 AP_GL_FUNCTIONS(AP_GL_DECLARE)
 
+/* --- The web (flywheel --web) ------------------------------------------------------------ */
+/* WebGL 2 is OpenGL ES 3.0 in the browser. It lacks a few OpenGL 3.3 calls; these stand in for
+   them, through browser extensions where the browser has one (else they do nothing). Shaders are
+   rewritten from GLSL 330 to GLSL ES 300 as they compile. Each frame waits for the browser's next
+   animation frame, through Asyncify, so a game's `while ap.frame() do` loop runs unchanged. */
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/html5.h>
+EM_JS(void, ap_web_color_mask_i, (unsigned i, int r, int g, int b, int a), {
+    var e = GLctx.getExtension('OES_draw_buffers_indexed');
+    if (e) e.colorMaskiOES(i, !!r, !!g, !!b, !!a);
+});
+EM_JS(void, ap_web_disable_i, (unsigned cap, unsigned i), {
+    var e = GLctx.getExtension('OES_draw_buffers_indexed');
+    if (e) e.disableiOES(cap, i);
+});
+EM_JS(void, ap_web_polygon_mode, (unsigned face, unsigned mode), {
+    var e = GLctx.getExtension('WEBGL_polygon_mode');
+    if (e) e.polygonModeWEBGL(face, mode);
+});
+/* Resolves at the browser's next animation frame (or soon, when the tab is hidden). */
+EM_ASYNC_JS(void, ap_web_next_frame, (void), {
+    await new Promise(function (resolve) {
+        var done = false;
+        var finish = function () { if (!done) { done = true; resolve(); } };
+        requestAnimationFrame(finish);
+        if (document.hidden) setTimeout(finish, 100);
+    });
+});
+EM_JS(void, ap_web_get_buffer_sub_data, (unsigned target, int offset, int size, void *data), {
+    GLctx.getBufferSubData(target, offset, HEAPU8, data, size);
+});
+static void APIENTRY web_get_buffer_sub_data(GLenum target, ptrdiff_t offset, ptrdiff_t size,
+                                             void *data) {
+    ap_web_get_buffer_sub_data(target, (int)offset, (int)size, data);
+}
+static void APIENTRY web_draw_buffer(GLenum buffer) {
+    glDrawBuffers_(1, &buffer);
+}
+static void APIENTRY web_color_mask_i(GLuint i, GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    ap_web_color_mask_i(i, r, g, b, a);
+}
+static void APIENTRY web_disable_i(GLenum cap, GLuint i) {
+    ap_web_disable_i(cap, i);
+}
+static void APIENTRY web_polygon_mode(GLenum face, GLenum mode) {
+    ap_web_polygon_mode(face, mode);
+}
+/* GLSL 330 core to GLSL ES 300: the version line, and default precisions ES requires. */
+static const char *web_glsl_header =
+    "#version 300 es\n"
+    "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
+    "precision highp sampler2DShadow;\nprecision highp sampler3D;\n"
+    "precision highp samplerCube;\nprecision highp sampler2DArray;\n";
+#endif
+
 /* --- State ------------------------------------------------------------------------------ */
 typedef struct {
     float x, y, u, v;
@@ -289,6 +345,9 @@ static struct {
     int width, height;             /* the window in points */
     int pixel_width, pixel_height; /* its drawable in pixels */
     int virtual_width, virtual_height;
+    /* On the web the window fills the page; a window opened at a fixed size keeps that size
+       as its coordinate space, scaled to fit (virtual_size(0, 0) returns to it). */
+    int fixed_width, fixed_height;
     int view_x, view_y, view_w, view_h; /* viewport of the current target, in pixels */
     float logical_w, logical_h;         /* coordinate space of the current target */
     /* time */
@@ -299,6 +358,9 @@ static struct {
     /* input */
     bool keys[AP_KEYS], previous_keys[AP_KEYS];
     Uint32 buttons, previous_buttons;
+    /* Buttons pressed and released by this frame's events, so a click (or a tap) that both
+       starts and ends between two frames still counts as pressed and released. */
+    Uint32 clicks, unclicks;
     float mouse_x, mouse_y, mouse_dx, mouse_dy, wheel_x, wheel_y;
     char text[128];
     SDL_Gamepad *gamepads[AP_MAX_GAMEPADS];
@@ -1363,7 +1425,26 @@ static const char *depth3_source =
 
 static GLuint compile(GLenum kind, const char **parts, int count, char *log, int log_size) {
     GLuint shader = glCreateShader_(kind);
+#ifdef __EMSCRIPTEN__
+    /* The first part opens with the version line; ES needs its own and default precisions. */
+    const char *web_parts[16];
+    char *first = NULL;
+    if (count > 0 && count <= 15 && strncmp(parts[0], "#version", 8) == 0) {
+        const char *rest = strchr(parts[0], '\n');
+        rest = rest ? rest + 1 : "";
+        first = (char *)malloc(strlen(web_glsl_header) + strlen(rest) + 1);
+        strcpy(first, web_glsl_header);
+        strcat(first, rest);
+        web_parts[0] = first;
+        for (int i = 1; i < count; i++)
+            web_parts[i] = parts[i];
+        parts = web_parts;
+    }
     glShaderSource_(shader, count, parts, NULL);
+    free(first);
+#else
+    glShaderSource_(shader, count, parts, NULL);
+#endif
     glCompileShader_(shader);
     GLint ok = 0;
     glGetShaderiv_(shader, GL_COMPILE_STATUS, &ok);
@@ -1619,9 +1700,16 @@ void ap_open(const char *title, long width, long height, long flags) {
         fail("cannot start the video system: %s", SDL_GetError());
         return;
     }
+#ifdef __EMSCRIPTEN__
+    /* WebGL 2 */
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+#else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, flags & 64 ? 8 : 0);
@@ -1632,6 +1720,10 @@ void ap_open(const char *title, long width, long height, long flags) {
     SDL_WindowFlags window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (flags & 1)
         window_flags |= SDL_WINDOW_RESIZABLE;
+#ifdef __EMSCRIPTEN__
+    /* The page sizes the canvas to the browser window; SDL follows it only when resizable. */
+    window_flags |= SDL_WINDOW_RESIZABLE;
+#endif
     if (flags & 2)
         window_flags |= SDL_WINDOW_FULLSCREEN;
     if (flags & 8)
@@ -1659,6 +1751,28 @@ void ap_open(const char *title, long width, long height, long flags) {
     if (!gl##name##_ && !missing)                                                                  \
         missing = "gl" #name;
     AP_GL_FUNCTIONS(AP_GL_LOAD)
+#ifdef __EMSCRIPTEN__
+    glDrawBuffer_ = web_draw_buffer;
+    glColorMaski_ = web_color_mask_i;
+    glDisablei_ = web_disable_i;
+    glPolygonMode_ = web_polygon_mode;
+    glGetBufferSubData_ = web_get_buffer_sub_data;
+    missing = NULL;
+#define AP_GL_CHECK(result, name, arguments)                                                       \
+    if (!gl##name##_ && !missing)                                                                  \
+        missing = "gl" #name;
+    AP_GL_FUNCTIONS(AP_GL_CHECK)
+    /* Float render targets (HDR, captured passes) and their filtering and blending. */
+    {
+        EMSCRIPTEN_WEBGL_CONTEXT_HANDLE web = emscripten_webgl_get_current_context();
+        emscripten_webgl_enable_extension(web, "EXT_color_buffer_float");
+        emscripten_webgl_enable_extension(web, "EXT_color_buffer_half_float");
+        emscripten_webgl_enable_extension(web, "OES_texture_float_linear");
+        emscripten_webgl_enable_extension(web, "EXT_float_blend");
+        emscripten_webgl_enable_extension(web, "OES_draw_buffers_indexed");
+        emscripten_webgl_enable_extension(web, "WEBGL_polygon_mode");
+    }
+#endif
     if (missing) {
         fail("the OpenGL driver lacks %s (OpenGL 3.3 is required)", missing);
         SDL_GL_DestroyContext(context);
@@ -1676,6 +1790,12 @@ void ap_open(const char *title, long width, long height, long flags) {
     A.listener_right[0] = 1;
     SDL_GL_SetSwapInterval(flags & 4 ? 0 : 1);
     refresh_size();
+#ifdef __EMSCRIPTEN__
+    if (!(flags & 1)) {
+        A.fixed_width = A.virtual_width = (int)width;
+        A.fixed_height = A.virtual_height = (int)height;
+    }
+#endif
 
     char log[1024] = "";
     const char *vertex[] = {vertex2_source};
@@ -1760,8 +1880,10 @@ void ap_open(const char *title, long width, long height, long flags) {
     use_blend(0);
     glDisable_(GL_DEPTH_TEST);
     glDisable_(GL_CULL_FACE);
+#ifndef __EMSCRIPTEN__ /* WebGL multisamples by the context's antialias attribute */
     if (flags & 16)
         glEnable_(0x809D /* GL_MULTISAMPLE */);
+#endif
     set_target();
     A.start_ticks = A.last_ticks = SDL_GetPerformanceCounter();
     A.delta = 1.0 / 60.0;
@@ -1864,9 +1986,11 @@ static void handle(const SDL_Event *e) {
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         A.buttons |= 1u << e->button.button;
+        A.clicks |= 1u << e->button.button;
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
         A.buttons &= ~(1u << e->button.button);
+        A.unclicks |= 1u << e->button.button;
         break;
     case SDL_EVENT_MOUSE_WHEEL:
         A.wheel_x += e->wheel.x;
@@ -1910,6 +2034,19 @@ static void present(void) {
         set_target();
     }
     SDL_GL_SwapWindow(A.window);
+#ifdef __EMSCRIPTEN__
+    /* The browser shows the canvas once control returns to it: wait for its next animation
+       frame, and more of them while a lower frame rate's budget is unspent. */
+    for (;;) {
+        ap_web_next_frame();
+        if (A.target_fps <= 0)
+            break;
+        double spent = (double)(SDL_GetPerformanceCounter() - A.last_ticks) /
+                       (double)SDL_GetPerformanceFrequency();
+        if (spent >= 1.0 / A.target_fps - 0.004)
+            break;
+    }
+#else
     if (A.target_fps > 0) {
         double budget = 1.0 / A.target_fps;
         double spent = (double)(SDL_GetPerformanceCounter() - A.last_ticks) /
@@ -1917,6 +2054,7 @@ static void present(void) {
         if (spent < budget)
             SDL_DelayPrecise((Uint64)((budget - spent) * 1e9));
     }
+#endif
 }
 /* Seconds every frame counts as, whatever it really took (0: the real time). */
 static double fixed_delta = 0;
@@ -1961,6 +2099,7 @@ bool ap_frame(void) {
     memcpy(A.previous_keys, A.keys, sizeof A.keys);
     memcpy(A.previous_pad_buttons, A.pad_buttons, sizeof A.pad_buttons);
     A.previous_buttons = A.buttons;
+    A.clicks = A.unclicks = 0;
     A.mouse_dx = A.mouse_dy = A.wheel_x = A.wheel_y = 0;
     A.text[0] = 0;
     SDL_Event event;
@@ -2006,17 +2145,17 @@ long ap_height(void) {
                                   : A.height;
 }
 long ap_window_width(void) {
-    return A.width;
+    return A.fixed_width > 0 ? A.fixed_width : A.width;
 }
 long ap_window_height(void) {
-    return A.height;
+    return A.fixed_height > 0 ? A.fixed_height : A.height;
 }
 /* Draw in a fixed coordinate space scaled to the window with bars; 0, 0 turns it off. */
 void ap_virtual_size(long width, long height) {
     if (!ready())
         return;
-    A.virtual_width = width > 0 ? (int)width : 0;
-    A.virtual_height = height > 0 ? (int)height : 0;
+    A.virtual_width = width > 0 ? (int)width : A.fixed_width;
+    A.virtual_height = height > 0 ? (int)height : A.fixed_height;
     if (!A.canvas)
         set_target();
 }
@@ -2026,7 +2165,19 @@ void ap_set_title(const char *title) {
 }
 void ap_set_size(long width, long height) {
     if (ready() && width > 0 && height > 0) {
+#ifdef __EMSCRIPTEN__
+        /* The page sizes the canvas; a fixed-size game gets the new size to scale instead. */
+        if (A.fixed_width > 0) {
+            if (A.virtual_width == A.fixed_width && A.virtual_height == A.fixed_height) {
+                A.virtual_width = (int)width;
+                A.virtual_height = (int)height;
+            }
+            A.fixed_width = (int)width;
+            A.fixed_height = (int)height;
+        }
+#else
         SDL_SetWindowSize(A.window, (int)width, (int)height);
+#endif
         refresh_size();
         if (!A.canvas)
             set_target();
@@ -2190,6 +2341,7 @@ void ap_tick_end(void) {
     memcpy(A.previous_pad_buttons, T.frame_pad, sizeof T.frame_pad);
     T.buttons = A.buttons;
     A.previous_buttons = T.frame_buttons;
+    A.clicks = A.unclicks = 0;
     T.ticking = false;
 }
 
@@ -2243,12 +2395,14 @@ bool ap_mouse_down(long button) {
     return button > 0 && button < 32 && (A.buttons >> button & 1);
 }
 bool ap_mouse_pressed(long button) {
-    return button > 0 && button < 32 && (A.buttons >> button & 1) &&
-           !(A.previous_buttons >> button & 1);
+    return button > 0 && button < 32 &&
+           (((A.buttons >> button & 1) && !(A.previous_buttons >> button & 1)) ||
+            (A.clicks >> button & 1));
 }
 bool ap_mouse_released(long button) {
-    return button > 0 && button < 32 && !(A.buttons >> button & 1) &&
-           (A.previous_buttons >> button & 1);
+    return button > 0 && button < 32 &&
+           ((!(A.buttons >> button & 1) && (A.previous_buttons >> button & 1)) ||
+            (A.unclicks >> button & 1));
 }
 bool ap_gamepad_connected(long pad) {
     return pad >= 0 && pad < AP_MAX_GAMEPADS && A.gamepads[pad] != NULL;
@@ -3928,14 +4082,24 @@ void ap_shadows(bool on, long size, double strength) {
     A.shadow_size = (int)size;
     glGenTextures_(1, &A.shadow_depth);
     glBindTexture_(GL_TEXTURE_2D, A.shadow_depth);
+#ifdef __EMSCRIPTEN__ /* WebGL 2 pairs DEPTH_COMPONENT24 with UNSIGNED_INT only */
+    glTexImage2D_(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, (int)size, (int)size, 0,
+                  GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+#else
     glTexImage2D_(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, (int)size, (int)size, 0,
                   GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+#endif
     glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+#ifdef __EMSCRIPTEN__ /* no border color in WebGL; the shaders treat points outside as lit */
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+#else
     glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812D /* GL_CLAMP_TO_BORDER */);
     glTexParameteri_(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812D);
     static const float border[4] = {1, 1, 1, 1};
     glTexParameterfv_(GL_TEXTURE_2D, 0x1004 /* GL_TEXTURE_BORDER_COLOR */, border);
+#endif
     glTexParameteri_(GL_TEXTURE_2D, 0x884C /* GL_TEXTURE_COMPARE_MODE */,
                      0x884E /* GL_COMPARE_REF_TO_TEXTURE */);
     glTexParameteri_(GL_TEXTURE_2D, 0x884D /* GL_TEXTURE_COMPARE_FUNC */, GL_LEQUAL);

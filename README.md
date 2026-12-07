@@ -47,8 +47,15 @@ flywheel game.fw                # or: flywheel --build game.fw -O3 -o game
 - Only for `import aperture.ttf`: FreeType (`pkg-config freetype2`).
 
 The native part is C compiled by Flywheel the first time a program imports Aperture, and
-cached. Developed and tested on Linux (X11, Wayland, and SDL's offscreen driver); the code
-uses nothing Linux-specific, but Windows has not been run.
+cached.
+
+Games also build for the browser with `flywheel --web main.fw`, which writes `main.html` and its
+files, drawing with WebGL 2 (it needs Emscripten at build time; SDL comes as an Emscripten port).
+The game fills the browser window. See [the web](../flywheel/docs/web.md#aperture) for what
+differs.
+
+Developed and tested on Linux (X11, Wayland, and SDL's offscreen driver); the code uses nothing
+Linux-specific, but Windows has not been run.
 
 ## The game loop
 
